@@ -36,6 +36,81 @@ refusing when a shell is attached, refusing when a process cannot be inspected, 
 case-insensitive name comparison, and that a source run never touches the console.
 # Changelog
 
+## v0.9.0
+
+### The window is now G-Helper's layout, measured rather than imitated
+
+The previous window was "G-Helper-inspired": the palette came from G-Helper but the
+structure was ours. It is now a port of G-Helper's actual `SettingsForm`, with every
+measurement taken from `app/Settings.Designer.cs` rather than eyeballed:
+
+| Property | G-Helper | Here |
+|---|---|---|
+| Client width | 849 | 849 |
+| Form padding | 11 | 11 |
+| Panel width | 827 | 827 |
+| Panel gap | 0 (docked flush) | 0 |
+| Section header | 787 × 40, icon 32 px at x=8, title at x=40, value right-aligned at x=387 | same |
+| Mode-button table | 787 × 128, equal columns, 188 × 120 buttons, margin 4, icon above caption | same |
+| Battery row | 707 × 40 slider, 73 × 36 "100 %" button | same |
+| Footer table | 787 × 58, 3 equal columns, 254 × 48 buttons | same |
+
+The panel stack (827 wide, at x = 11, flush): Performance Mode 208, Charge Mode 208,
+Battery Charge Limit 160, Startup 50, Options 50, Version 50, Footer 88 — client
+**849 × 836**. Verified on real Tk: the client and every panel land on those exact
+pixels.
+
+Controls are rendered like G-Helper's `RButton`: flat, 5 px radius, `buttonMain`
+fill, `borderMain` 1 px resting border, and when active the border takes the option's
+accent with the top edge lightened 15 % plus a fading accent tint. Hover shifts the
+fill 4 %, press 8 %, and there is no focus ring. The palette already matched
+(`#1c1c1c` surface, `#2e2e2e` / `#242424` buttons, `#f0f0f0` text, and the
+green/blue/red/orange accents).
+
+Our features are slotted into G-Helper's slots: four thermal modes in the
+performance table, five charge modes in the second table, Dell's Custom thresholds on
+two sliders in the battery row, and the diagnostics in the version row where
+G-Helper puts its small buttons. G-Helper's 32 px PNG artwork is **not** copied; the
+icons are our own vector glyphs at the same size and placement.
+
+### Controls the first port attempt dropped, restored
+
+Restructuring the layout silently removed working features. All of them are back, in
+slots G-Helper itself provides:
+
+- **Start with Windows** and **Reapply on power change** checkboxes, in G-Helper's
+  `panelStartup` row.
+- **Apply saved** and **Reset to default** in the footer; **Quit** stays.
+- **BIOS password** in the version row (masked prompt; still session-only and
+  never written to disk). This one matters: without it, writes on a
+  password-protected BIOS are refused.
+- **Doctor report** and **Diagnose WMI** in the version row, in the same scrollable
+  popup as before.
+- The battery/status summary moved into the section headers, where G-Helper shows
+  its own state: battery header = `85% · on AC · health 90.4%`, performance header =
+  hottest reading, charge header = active configuration.
+
+Everything the previous release fixed still holds: thermal writes are verified by
+read-back and selection only follows the firmware's own report, charge writes are
+verified end to end, failed writes revert, the periodic thermal re-read runs, and a
+dropped poll cannot freeze the panel.
+
+### Attribution
+
+The layout measurements are G-Helper's, taken from `Settings.Designer.cs`; both
+projects are GPL-3.0. `CREDITS.md` now records this precisely, and
+[`docs/ghelper-layout-spec.md`](docs/ghelper-layout-spec.md) documents every
+extracted number so the port can be checked against the source.
+
+### Tests
+
+**804 passed**, 6 skipped. New coverage: the exact panel stack and rects, the
+version-row and startup-row geometry, mode-button sizes and accents,
+selected/hover/disabled rendering, slider clamping and drag semantics, the restored
+checkbox handlers, the password flow, the Doctor/Diagnose routing, and the header
+summary formatting. Widget tests that need a real Tk root skip cleanly on the
+Linux CI runner.
+
 ## v0.8.0
 
 A four-agent review was run against this tool: Dell's own assemblies, the hardware,

@@ -6,6 +6,14 @@ It ships with CPython on Windows, so the app has **zero required dependencies**
 and starts instantly -- the two properties that make G-Helper pleasant. The
 trade-off is a plainer look than a WinUI/Qt app, which is the right call here.
 
+Layout
+------
+The window is a 1:1 port of G-Helper's ``SettingsForm`` (see
+``docs/ghelper-layout-spec.md``): 849x836 client area, 11px form padding, and a
+flush top-down stack of seven 827px-wide panels. The geometry constants and pure
+rect helpers live at module level so the structure is testable without a display
+-- CI runs headless on ubuntu-latest.
+
 Threading rule
 --------------
 Both cctk writes and WMI reads can take hundreds of milliseconds. Every one of
@@ -19,6 +27,7 @@ from __future__ import annotations
 import logging
 import sys
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -39,6 +48,268 @@ from . import theme, widgets
 log = logging.getLogger(__name__)
 
 WINDOW_TITLE = f"{C.APP_DISPLAY_NAME} {C.APP_VERSION}"
+
+
+# ---------------------------------------------------------------------------
+# Layout geometry -- extracted from G-Helper's Settings.Designer.cs
+#
+# WinForms device-independent pixels map 1:1 to tkinter pixels at the default
+# scaling, so these are literal numbers from the spec, not roundings. See
+# docs/ghelper-layout-spec.md for the source of every value.
+# ---------------------------------------------------------------------------
+
+#: Client area of the window (G-Helper is 849 wide; height trimmed to content).
+CLIENT_WIDTH = 849
+CLIENT_HEIGHT = 836
+
+#: Padding on every side of the client area.
+FORM_PADDING = 11
+
+#: Panels are full inner width, at x = 11, docked flush (no gap).
+PANEL_WIDTH = CLIENT_WIDTH - 2 * FORM_PADDING  # 827
+
+#: Top-down panel stack: (attribute name, height). The heights plus the two
+#: 11px paddings sum to :data:`CLIENT_HEIGHT` exactly.
+PANEL_STACK: tuple[tuple[str, int], ...] = (
+    ("panelPerformance", 208),
+    ("panelCharge", 208),
+    ("panelBattery", 160),
+    # G-Helper's own panelStartup slot: the two startup checkboxes. The port
+    # omitted it, which silently deleted both user-facing toggles.
+    ("panelStartup", 50),
+    ("panelOptions", 50),
+    ("panelVersion", 50),
+    ("panelFooter", 88),
+)
+
+@dataclass(frozen=True)
+class Rect:
+    """A control rectangle in panel-local pixels."""
+
+    x: int
+    y: int
+    width: int
+    height: int
+
+    @property
+    def right(self) -> int:
+        return self.x + self.width
+
+    @property
+    def bottom(self) -> int:
+        return self.y + self.height
+
+
+# Section headers (used by panels 1, 2 and 3).
+HEADER_WIDTH = 787
+HEADER_HEIGHT = 40
+HEADER_X = 20
+HEADER_Y = 20
+BATTERY_HEADER_HEIGHT = 44
+BATTERY_HEADER_Y = 15
+
+# Tables: 787 wide, one 128px row.
+TABLE_WIDTH = 787
+TABLE_HEIGHT = 128
+TABLE_X = 20
+TABLE_Y = 60
+PERFORMANCE_TABLE_RECT = Rect(TABLE_X, TABLE_Y, TABLE_WIDTH, TABLE_HEIGHT)
+CHARGE_TABLE_RECT = Rect(TABLE_X, TABLE_Y, TABLE_WIDTH, TABLE_HEIGHT)
+
+# Buttons inside the tables.
+PERFORMANCE_COLUMNS = 4
+PERFORMANCE_BUTTON_WIDTH = 188
+PERFORMANCE_BUTTON_HEIGHT = 120
+
+CHARGE_COLUMNS = 5
+CHARGE_BUTTON_WIDTH = 149
+CHARGE_BUTTON_HEIGHT = 120
+
+# Panel 3 -- battery charge limit.
+BATTERY_HEADER_RECT = Rect(HEADER_X, BATTERY_HEADER_Y, HEADER_WIDTH, BATTERY_HEADER_HEIGHT)
+BATTERY_STOP_SLIDER_RECT = Rect(20, 60, 707, 40)
+BATTERY_FULL_BUTTON_RECT = Rect(728, 62, 73, 36)
+BATTERY_START_SLIDER_RECT = Rect(20, 104, 707, 40)
+#: The custom-threshold apply action. G-Helper's battery panel has one slider and
+#: applies on release; Dell's Custom mode needs two numbers, so the second row
+#: gets a small Apply button in the free slot next to the start slider.
+BATTERY_APPLY_BUTTON_RECT = Rect(728, 104, 73, 36)
+
+# Panel 4 -- startup toggles (G-Helper's panelStartup).
+#: G-Helper's ``checkStartup``: 216x50, docked left at the 20px panel padding.
+STARTUP_CHECKBOX_RECT = Rect(20, 0, 216, 50)
+#: The second toggle sits beside it in the same row.
+STARTUP_REAPPLY_RECT = Rect(250, 0, 240, 50)
+
+# Panel 5 -- privilege/helper line plus the message surface.
+OPTIONS_PRIVILEGE_RECT = Rect(20, 0, 787, 26)
+OPTIONS_MESSAGE_RECT = Rect(20, 26, 787, 24)
+
+# Panel 6 -- version row. G-Helper docks its small 163x40 buttons on the right
+# of this row; this port needs four actions, so they are 140x40 and right-docked
+# at the same inner positions (215, 359, 503, 647). The label shrinks to 195x40
+# so the first button starts where the label ends.
+VERSION_LABEL_RECT = Rect(20, 5, 195, 40)
+VERSION_BUTTON_WIDTH = 140
+VERSION_BUTTON_HEIGHT = 40
+VERSION_BUTTON_Y = 5
+#: Panel-local x of each right-docked version-row button, per G-Helper's row.
+VERSION_BUTTON_XS: tuple[int, ...] = (215, 359, 503, 647)
+
+# Panel 7 -- footer table.
+FOOTER_TABLE_RECT = Rect(20, 10, 787, 58)
+FOOTER_COLUMNS = 3
+FOOTER_BUTTON_HEIGHT = 48
+#: The hint line lives in the footer's otherwise-empty 20px bottom padding.
+FOOTER_HINT_RECT = Rect(20, 68, 787, 20)
+
+#: How much taller the window becomes when the elevation banner is required.
+#: The spec's 849x836 client area has no spare row for it, and the banner is a
+#: conditionally-shown safety affordance -- so it extends the window instead of
+#: silently clipping.
+ELEVATION_BANNER_HEIGHT = 76
+
+PERFORMANCE_HEADER_RECT = Rect(HEADER_X, HEADER_Y, HEADER_WIDTH, HEADER_HEIGHT)
+CHARGE_HEADER_RECT = Rect(HEADER_X, HEADER_Y, HEADER_WIDTH, HEADER_HEIGHT)
+
+
+def column_widths(total: int, columns: int) -> tuple[int, ...]:
+    """Split ``total`` pixels into ``columns`` near-equal widths.
+
+    WinForms ``ColumnStyles`` with percentage sizes distribute the remainder the
+    same way (leftmost columns take the extra pixel), so the final rectangles are
+    reproducible to the pixel.
+    """
+    if columns <= 0:
+        raise ValueError("columns must be positive")
+    base, extra = divmod(total, columns)
+    return tuple(base + (1 if index < extra else 0) for index in range(columns))
+
+
+def button_column_rects(
+    table: Rect,
+    columns: int,
+    button_width: int,
+    button_height: int,
+    *,
+    margin: int = 4,
+) -> tuple[Rect, ...]:
+    """Rects for table buttons docked to fill their cell, with ``margin``."""
+    rects: list[Rect] = []
+    offset = 0
+    for width in column_widths(table.width, columns):
+        slack = max(0, width - 2 * margin - button_width)
+        rects.append(
+            Rect(
+                table.x + offset + margin + slack // 2,
+                table.y + margin,
+                button_width,
+                button_height,
+            )
+        )
+        offset += width
+    return tuple(rects)
+
+
+def docked_column_rects(
+    table: Rect,
+    columns: int,
+    *,
+    margin_x: int = 4,
+    margin_y: int = 5,
+) -> tuple[Rect, ...]:
+    """Rects for buttons docked to fill their cell in both directions."""
+    rects: list[Rect] = []
+    offset = 0
+    for width in column_widths(table.width, columns):
+        rects.append(
+            Rect(
+                table.x + offset + margin_x,
+                table.y + margin_y,
+                width - 2 * margin_x,
+                table.height - 2 * margin_y,
+            )
+        )
+        offset += width
+    return tuple(rects)
+
+
+def panel_origins() -> tuple[tuple[str, Rect], ...]:
+    """Absolute panel rectangles, stacked top-down inside the form padding."""
+    result: list[tuple[str, Rect]] = []
+    y = FORM_PADDING
+    for name, height in PANEL_STACK:
+        result.append((name, Rect(FORM_PADDING, y, PANEL_WIDTH, height)))
+        y += height
+    return tuple(result)
+
+
+def performance_button_rects() -> tuple[Rect, ...]:
+    return button_column_rects(
+        PERFORMANCE_TABLE_RECT,
+        PERFORMANCE_COLUMNS,
+        PERFORMANCE_BUTTON_WIDTH,
+        PERFORMANCE_BUTTON_HEIGHT,
+    )
+
+
+def charge_button_rects() -> tuple[Rect, ...]:
+    return button_column_rects(
+        CHARGE_TABLE_RECT,
+        CHARGE_COLUMNS,
+        CHARGE_BUTTON_WIDTH,
+        CHARGE_BUTTON_HEIGHT,
+    )
+
+
+def footer_button_rects() -> tuple[Rect, ...]:
+    return docked_column_rects(Rect(20, 10, 787, 58), FOOTER_COLUMNS)
+
+
+def version_button_rects() -> tuple[Rect, ...]:
+    """Rects for the four right-docked version-row actions.
+
+    G-Helper's ``panelVersion`` docks up to three 163x40 buttons on the right of
+    the row; this port needs four, so they are 140x40 at the same inner
+    positions, in the spec's order: Doctor, Diagnose, BIOS pwd, Updates.
+    """
+    return tuple(
+        Rect(x, VERSION_BUTTON_Y, VERSION_BUTTON_WIDTH, VERSION_BUTTON_HEIGHT)
+        for x in VERSION_BUTTON_XS
+    )
+
+
+#: Materialised once: the row order is fixed and the build/tests share it.
+VERSION_BUTTON_RECTS: tuple[Rect, ...] = version_button_rects()
+
+
+def configure_window(root, *, palette) -> None:
+    """Apply the G-Helper window geometry and surface colour to a Tk root.
+
+    Split out so the exact numbers can be asserted in a display-free test.
+    """
+    root.title(WINDOW_TITLE)
+    root.geometry(f"{CLIENT_WIDTH}x{CLIENT_HEIGHT}")
+    root.resizable(False, False)
+    root.minsize(CLIENT_WIDTH, CLIENT_HEIGHT)
+    root.configure(bg=palette.form_back)
+
+
+#: The ported window is dark unless the user explicitly chose another theme:
+#: the layout spec's colours (form #1c1c1c, text #f0f0f0) are G-Helper's dark
+#: theme, and "follow the OS" made the port render light on a light-mode desktop.
+DEFAULT_THEME = "dark"
+
+
+def resolve_palette(settings) -> theme.Palette:
+    """Pick the palette for this window.
+
+    An explicit ``theme`` setting still wins -- ``light`` and ``windows`` keep
+    working -- but the unset default is the spec's dark palette instead of the
+    operating-system preference.
+    """
+    setting = getattr(settings, "theme", None) or DEFAULT_THEME
+    return theme.resolve(setting)
 
 
 # ---------------------------------------------------------------------------
@@ -63,8 +334,35 @@ def battery_text(battery: BatteryStatus | None) -> str:
     return " - ".join(bits) or "detected"
 
 
+def battery_header_text(battery: BatteryStatus | None) -> str:
+    """Battery panel header value: ``85% · on AC · health 90.4%``.
+
+    G-Helper prints the battery summary in the section header's right-hand
+    label, not in a status table; this is that summary. Only facts the telemetry
+    actually reported are included, and ``—`` stands in when there is no battery
+    source at all -- the same honest dash the other headers use.
+    """
+    if battery is None:
+        return "—"
+    bits: list[str] = []
+    if battery.percent is not None:
+        bits.append(f"{battery.percent}%")
+    if battery.plugged_in is not None:
+        if battery.charging:
+            bits.append("charging")
+        else:
+            bits.append("on AC" if battery.plugged_in else "on battery")
+    if battery.health_percent is not None:
+        bits.append(f"health {battery.health_percent}%")
+    return " · ".join(bits) or "—"
+
+
 def status_rows(status: SystemStatus) -> list[tuple[str, str]]:
-    """Label/value pairs for the status panel."""
+    """Label/value pairs for a status summary.
+
+    The G-Helper port has no status table, but the CLI and the existing helper
+    tests share this formatting, so it stays a pure function.
+    """
     rows: list[tuple[str, str]] = [("Battery", battery_text(status.battery))]
 
     cpu = status.cpu_temperature
@@ -81,9 +379,68 @@ def status_rows(status: SystemStatus) -> list[tuple[str, str]]:
     return rows
 
 
+def hottest_temperature_text(status: SystemStatus) -> str:
+    """Header value for the performance panel: ``<sensor> <n> °C`` or an em dash.
+
+    The spec says "the hottest readable temperature", so every reading is
+    considered rather than only the CPU one; with no readable sensor the panel
+    shows ``—`` instead of inventing a number.
+    """
+    readings = getattr(status, "temperatures", None) or []
+    if not readings:
+        return "—"
+    try:
+        hottest = max(readings, key=lambda reading: float(reading.celsius))
+        return f"{hottest.name} {float(hottest.celsius):.0f} °C"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def charge_config_text(config: ChargeConfig | None) -> str:
+    """Header value for the charge/battery panels: the active configuration."""
+    if config is None:
+        return "—"
+    if config.mode.needs_thresholds:
+        return f"Custom {config.start}–{config.stop} %"
+    return config.mode.label
+
+
 #: Display order for the Dell ACPI-WMI thermal-mode radios. Names match
 #: ``thermal.THERMAL_MODES``.
 THERMAL_MODE_ORDER = ("Balanced", "Cool", "Quiet", "Ultra")
+
+#: Accent per thermal button, straight from the spec / ``theme.MODE_ACCENTS``.
+THERMAL_MODE_ACCENTS: dict[str, str] = {
+    name: theme.mode_accent(name) for name in THERMAL_MODE_ORDER
+}
+
+#: Charge buttons, in G-Helper's table order (and Dell's enum order).
+CHARGE_MODE_ORDER: tuple[ChargeMode, ...] = (
+    ChargeMode.STANDARD,
+    ChargeMode.EXPRESS,
+    ChargeMode.PRIMARILY_AC,
+    ChargeMode.ADAPTIVE,
+    ChargeMode.CUSTOM,
+)
+
+#: Captions are the spec's short forms, not ``ChargeMode.label`` (which is the
+#: CLI wording, e.g. "Express Charge").
+CHARGE_MODE_CAPTIONS: dict[ChargeMode, str] = {
+    ChargeMode.STANDARD: "Standard",
+    ChargeMode.EXPRESS: "Express",
+    ChargeMode.PRIMARILY_AC: "Primarily AC",
+    ChargeMode.ADAPTIVE: "Adaptive",
+    ChargeMode.CUSTOM: "Custom",
+}
+
+#: Accent per charge button, from the spec.
+CHARGE_MODE_ACCENTS: dict[ChargeMode, str] = {
+    ChargeMode.STANDARD: theme.ACCENT_STANDARD,
+    ChargeMode.EXPRESS: theme.ACCENT_TURBO,
+    ChargeMode.PRIMARILY_AC: theme.ACCENT_ECO,
+    ChargeMode.ADAPTIVE: theme.ACCENT_GRAY,
+    ChargeMode.CUSTOM: theme.ACCENT_CUSTOM,
+}
 
 #: How many status polls occur between re-reads of the thermal mode.
 #:
@@ -116,6 +473,26 @@ def profile_options(caps) -> tuple[ThermalProfile, ...]:
 
 def charge_options(caps) -> tuple[ChargeMode, ...]:
     return caps.charge_modes or tuple(ChargeMode)
+
+
+def ask_bios_password(root=None) -> str | None:
+    """Ask for the BIOS password in a masked modal; ``None`` means cancelled.
+
+    G-Helper's layout has no room for a permanent password field, so the version
+    row's "BIOS pwd" button opens this prompt instead. ``show="*"`` keeps the
+    value off the screen, and the string only ever lives in memory. The tkinter
+    import is deliberately local: importing this module must not pull tkinter in.
+    """
+    from tkinter import simpledialog
+
+    return simpledialog.askstring(
+        "BIOS password",
+        "BIOS password (only needed if the BIOS has one; it is kept in "
+        "memory for this session and never written to disk).\n\n"
+        "Leave empty to clear it.",
+        show="*",
+        parent=root,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -160,26 +537,32 @@ class HelperWindow:
         # status refresh, so without this the same hardware facts were re-printed
         # every few seconds and buried everything else in the log.
         self._logged_capability_notes: list[str] = []
+        # The last charge description written to the shared hint line, so the
+        # periodic status poll does not stomp a thermal hint with the same text.
+        self._last_charge_hint: str | None = None
+        self._active_profile: ThermalProfile | None = None
 
         # G-Helper's palette. Read once at construction: the window is not
         # designed to flip theme live, and re-styling every widget on the fly is
         # what makes this kind of GUI fragile.
-        self.palette = theme.resolve(getattr(service.settings, "theme", None))
+        self.palette = resolve_palette(service.settings)
 
         self.root = tk.Tk()
-        self.root.title(WINDOW_TITLE)
-        self.root.minsize(420, 460)
-        self.root.configure(bg=self.palette.form_back)
+        configure_window(self.root, palette=self.palette)
 
-        self._status_var = tk.StringVar(value="")
-        self._message_var = tk.StringVar(value="")
-        self._profile_var = tk.StringVar(value="")
+        # Selection state. The accent fill is the only indicator, so these are the
+        # single source of truth for "what the firmware last reported".
+        self._thermal_var = tk.StringVar(value="")
         self._charge_var = tk.StringVar(value="")
-        self._charge_start_var = tk.StringVar(value=str(C.CUSTOM_START_MIN))
-        self._charge_stop_var = tk.StringVar(value=str(C.CUSTOM_STOP_MIN + 20))
-        self._password_var = tk.StringVar(value="")
-        self._reapply_var = tk.BooleanVar(value=service.settings.reapply_on_power_change)
-        self._startup_var = tk.BooleanVar(value=service.settings.apply_profile_on_startup)
+        # Startup toggles, restored from the saved settings exactly as the
+        # pre-port window did. They are writes to the settings file, not to the
+        # firmware, so they are plain checkboxes and never gated on capabilities.
+        self._startup_var = tk.BooleanVar(
+            value=bool(service.settings.apply_profile_on_startup)
+        )
+        self._reapply_var = tk.BooleanVar(
+            value=bool(service.settings.reapply_on_power_change)
+        )
 
         self._build()
         self._wire_tray(use_tray)
@@ -189,211 +572,328 @@ class HelperWindow:
 
     # -- construction -----------------------------------------------------
     def _build(self) -> None:
-        tk, ttk = self.tk, self.ttk
+        tk = self.tk
         p = self.palette
 
-        outer = tk.Frame(self.root, bg=p.form_back, padx=theme.WINDOW_PAD,
-                         pady=theme.WINDOW_PAD)
+        outer = tk.Frame(self.root, bg=p.form_back, padx=FORM_PADDING,
+                         pady=FORM_PADDING)
         outer.pack(fill="both", expand=True)
         self._outer = outer
 
-        header = tk.Label(
-            outer,
-            text=self._header_text(),
-            font=("Segoe UI", 11, "bold"),
-            bg=p.form_back,
-            fg=p.fore_main,
-            wraplength=400,
-            justify="left",
-            anchor="w",
-        )
-        header.pack(fill="x")
-        tk.Label(
-            outer,
-            text=f"control: {getattr(self.service.control, 'name', '?')}   "
-                 f"telemetry: {getattr(self.service.telemetry, 'name', '?')}",
-            bg=p.form_back,
-            fg=p.fore_dim,
-            font=("Segoe UI", 8),
-            anchor="w",
-        ).pack(fill="x")
+        # The panel stack is created in spec order and packed flush: the
+        # separation between sections comes from their internal padding, exactly
+        # as G-Helper docks its panels.
+        self._panels: dict[str, object] = {}
+        for name, height in PANEL_STACK:
+            panel = tk.Frame(outer, width=PANEL_WIDTH, height=height, bg=p.form_back)
+            panel.pack(fill="x")
+            panel.pack_propagate(False)
+            self._panels[name] = panel
 
-        # Elevation state, stated plainly -- including which code path will carry
-        # a write. The packaged executable asks for administrator rights in its
-        # manifest, so this normally reads "administrator". A source install is
+        self._build_performance(self._panels["panelPerformance"])
+        self._build_charge(self._panels["panelCharge"])
+        self._build_battery(self._panels["panelBattery"])
+        self._build_startup(self._panels["panelStartup"])
+        self._build_options(self._panels["panelOptions"])
+        self._build_version(self._panels["panelVersion"])
+        self._build_footer(self._panels["panelFooter"])
+
+        self._elevate_frame = tk.Frame(outer, bg=p.form_back)
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _place(self, widget, rect: Rect) -> None:
+        """Place ``widget`` at an exact panel-local rectangle."""
+        widget.place(x=rect.x, y=rect.y, width=rect.width, height=rect.height)
+
+    def _build_performance(self, panel) -> None:
+        p = self.palette
+        self._performance_header = widgets.PanelHeader(
+            panel,
+            palette=p,
+            title="Performance Mode",
+            width=HEADER_WIDTH,
+            height=HEADER_HEIGHT,
+            icon="gauge",
+        )
+        self._set_header_value(self._performance_header, "—")
+        self._place(self._performance_header, PERFORMANCE_HEADER_RECT)
+
+        self._thermal_buttons: dict[str, widgets.ModeButton] = {}
+        for index, name in enumerate(THERMAL_MODE_ORDER):
+            rect = performance_button_rects()[index]
+            button = widgets.ModeButton(
+                panel,
+                palette=p,
+                title=name,
+                accent=THERMAL_MODE_ACCENTS[name],
+                command=lambda value=name: self._select_and_apply_thermal(value),
+                width=PERFORMANCE_BUTTON_WIDTH,
+                height=PERFORMANCE_BUTTON_HEIGHT,
+                icon="gauge",
+            )
+            self._place(button, rect)
+            self._thermal_buttons[name] = button
+
+    def _build_charge(self, panel) -> None:
+        p = self.palette
+        self._charge_header = widgets.PanelHeader(
+            panel,
+            palette=p,
+            title="Charge Mode",
+            width=HEADER_WIDTH,
+            height=HEADER_HEIGHT,
+            icon="battery",
+        )
+        self._set_header_value(self._charge_header, "—")
+        self._place(self._charge_header, CHARGE_HEADER_RECT)
+
+        self._charge_buttons: dict[ChargeMode, widgets.ModeButton] = {}
+        for index, mode in enumerate(CHARGE_MODE_ORDER):
+            rect = charge_button_rects()[index]
+            button = widgets.ModeButton(
+                panel,
+                palette=p,
+                title=CHARGE_MODE_CAPTIONS[mode],
+                accent=CHARGE_MODE_ACCENTS[mode],
+                command=lambda value=mode.value: self._select_charge_mode(value),
+                width=CHARGE_BUTTON_WIDTH,
+                height=CHARGE_BUTTON_HEIGHT,
+                icon="battery",
+            )
+            self._place(button, rect)
+            self._charge_buttons[mode] = button
+
+    def _build_battery(self, panel) -> None:
+        p = self.palette
+        self._battery_header = widgets.PanelHeader(
+            panel,
+            palette=p,
+            title="Battery Charge Limit",
+            variant="battery",
+            icon="battery",
+            width=HEADER_WIDTH,
+            height=BATTERY_HEADER_HEIGHT,
+        )
+        self._set_header_value(self._battery_header, "—")
+        self._place(self._battery_header, BATTERY_HEADER_RECT)
+
+        self._stop_slider = widgets.Slider(
+            panel,
+            palette=p,
+            from_=C.CUSTOM_STOP_MIN,
+            to=C.CUSTOM_STOP_MAX,
+            value=C.CUSTOM_STOP_MIN + 20,
+            command=self._on_threshold_slider,
+            width=BATTERY_STOP_SLIDER_RECT.width,
+            height=BATTERY_STOP_SLIDER_RECT.height,
+            step=1,
+            accent=theme.ACCENT_STANDARD,
+        )
+        self._place(self._stop_slider, BATTERY_STOP_SLIDER_RECT)
+
+        self._battery_full_button = widgets.ActionButton(
+            panel,
+            palette=p,
+            text="100 %",
+            command=self._on_charge_full,
+            width=BATTERY_FULL_BUTTON_RECT.width,
+            height=BATTERY_FULL_BUTTON_RECT.height,
+            icon="battery",
+        )
+        self._place(self._battery_full_button, BATTERY_FULL_BUTTON_RECT)
+
+        self._start_slider = widgets.Slider(
+            panel,
+            palette=p,
+            from_=C.CUSTOM_START_MIN,
+            to=C.CUSTOM_START_MAX,
+            value=C.CUSTOM_START_MIN,
+            command=self._on_threshold_slider,
+            width=BATTERY_START_SLIDER_RECT.width,
+            height=BATTERY_START_SLIDER_RECT.height,
+            step=1,
+            accent=theme.ACCENT_STANDARD,
+        )
+        self._place(self._start_slider, BATTERY_START_SLIDER_RECT)
+
+        # G-Helper applies its single battery slider on release. Dell's Custom
+        # mode needs two numbers, so the free slot beside the start slider carries
+        # an explicit Apply action rather than writing on every drag event.
+        self._apply_charge_button = widgets.ActionButton(
+            panel,
+            palette=p,
+            text="Apply",
+            command=self._on_apply_charge,
+            width=BATTERY_APPLY_BUTTON_RECT.width,
+            height=BATTERY_APPLY_BUTTON_RECT.height,
+            secondary=True,
+        )
+        self._place(self._apply_charge_button, BATTERY_APPLY_BUTTON_RECT)
+
+    def _build_startup(self, panel) -> None:
+        """G-Helper's ``panelStartup``: the two saved-setting checkboxes.
+
+        The layout port dropped this row, which silently deleted both toggles --
+        the app could no longer be told to re-apply its saved settings at login
+        or whenever AC power changes. G-Helper's ``checkStartup`` is 216x50 at
+        x = 20; the second toggle sits beside it at x = 250.
+        """
+        self._startup_check = self._startup_checkbox(
+            panel,
+            text="Start with Windows",
+            variable=self._startup_var,
+            command=self._on_toggle_startup,
+            rect=STARTUP_CHECKBOX_RECT,
+        )
+        self._reapply_check = self._startup_checkbox(
+            panel,
+            text="Reapply on power change",
+            variable=self._reapply_var,
+            command=self._on_toggle_reapply,
+            rect=STARTUP_REAPPLY_RECT,
+        )
+
+    def _startup_checkbox(self, panel, *, text, variable, command, rect: Rect):
+        """One G-Helper check control in the window's own palette.
+
+        tk's ``Checkbutton`` is the only control here that is a native widget
+        rather than one of ``gui.widgets`` -- the port has no themed checkbox,
+        and adding one would mean touching the theme modules. Colouring it from
+        the palette keeps it inside the same dark/light surface language.
+        """
+        checkbox = self.tk.Checkbutton(
+            panel,
+            text=text,
+            variable=variable,
+            command=command,
+            bg=self.palette.form_back,
+            fg=self.palette.fore_main,
+            activebackground=self.palette.form_back,
+            activeforeground=self.palette.fore_main,
+            selectcolor=self.palette.button_second,
+            font=("Segoe UI", 9),
+            anchor="w",
+            highlightthickness=0,
+            bd=0,
+        )
+        self._place(checkbox, rect)
+        return checkbox
+
+    def _build_options(self, panel) -> None:
+        tk = self.tk
+        p = self.palette
+        # Elevation/helper state, stated plainly -- including which code path will
+        # carry a write. The packaged executable asks for administrator rights in
+        # its manifest, so this normally reads "administrator". A source install is
         # not elevated, but an installed privileged helper still performs the
         # writes; claiming they "will be refused" in that case was simply false.
         self._privilege_label = tk.Label(
-            outer,
+            panel,
             text="",
             bg=p.form_back,
             fg=p.fore_dim,
             font=("Segoe UI", 8),
             anchor="w",
+            justify="left",
+            wraplength=OPTIONS_PRIVILEGE_RECT.width,
         )
-        self._privilege_label.pack(fill="x", pady=(0, theme.GROUP_GAP))
+        self._place(self._privilege_label, OPTIONS_PRIVILEGE_RECT)
         self._update_privilege_label()
 
-        # -- thermal mode (Dell ACPI-WMI) ---------------------------------
-        #
-        # A separate interface from the ThermalManagement BIOS attribute above.
-        # This is the one Dell Power Manager uses on models that have no such
-        # attribute (this XPS 13 7390 2-in-1 among them), and it is why the
-        # Performance buttons above are correctly disabled there.
-        self._thermal_header = widgets.SectionHeader(
-            outer, text="Thermal mode (Dell ACPI-WMI)", palette=p
-        )
-        self._thermal_header.pack(fill="x", pady=(0, 4))
-
-        self._thermal_frame = tk.Frame(outer, bg=p.form_back)
-        self._thermal_frame.pack(fill="x", pady=(0, 4))
-
-        self._thermal_var = tk.StringVar(value="")
-        self._thermal_buttons: dict[str, widgets.ModeButton] = {}
-        for name in THERMAL_MODE_ORDER:
-            button = widgets.ModeButton(
-                self._thermal_frame,
-                text=name,
-                accent=theme.mode_accent(name),
-                palette=p,
-                command=lambda value=name: self._select_and_apply_thermal(value),
-            )
-            button.pack(side="left", padx=(0, 6))
-            self._thermal_buttons[name] = button
-
-        self._thermal_hint = widgets.Hint(outer, palette=p)
-        self._thermal_hint.pack(fill="x", pady=(0, theme.GROUP_GAP))
-
-        # -- battery charge -----------------------------------------------
-        self._charge_header = widgets.SectionHeader(
-            outer, text="Battery charge", palette=p
-        )
-        self._charge_header.pack(fill="x", pady=(0, 4))
-
-        self._charge_frame = tk.Frame(outer, bg=p.form_back)
-        self._charge_frame.pack(fill="x", pady=(0, 4))
-
-        # Charge modes are exclusive but there are five of them, so they wrap onto
-        # two rows rather than becoming an unreadably wide single row.
-        self._charge_buttons: dict[ChargeMode, widgets.ModeButton] = {}
-        for index, mode in enumerate(ChargeMode):
-            button = widgets.ModeButton(
-                self._charge_frame,
-                text=mode.label,
-                accent=theme.ACCENT_STANDARD,
-                palette=p,
-                command=lambda value=mode.value: self._select_charge_mode(value),
-            )
-            button.grid(row=index // 3, column=index % 3, padx=(0, 6), pady=(0, 6),
-                        sticky="w")
-            self._charge_buttons[mode] = button
-
-        self._thresholds_frame = tk.Frame(outer, bg=p.form_back)
-        thresholds = self._thresholds_frame
-        thresholds.pack(fill="x", pady=(2, 2))
-        tk.Label(thresholds, text="Custom start %", bg=p.form_back, fg=p.fore_main,
-                 font=("Segoe UI", 9)).pack(side="left")
-        self._start_spin = ttk.Spinbox(
-            thresholds,
-            from_=C.CUSTOM_START_MIN,
-            to=C.CUSTOM_START_MAX,
-            width=5,
-            textvariable=self._charge_start_var,
-        )
-        self._start_spin.pack(side="left", padx=(4, 12))
-        tk.Label(thresholds, text="stop %", bg=p.form_back, fg=p.fore_main,
-                 font=("Segoe UI", 9)).pack(side="left")
-        self._stop_spin = ttk.Spinbox(
-            thresholds,
-            from_=C.CUSTOM_STOP_MIN,
-            to=C.CUSTOM_STOP_MAX,
-            width=5,
-            textvariable=self._charge_stop_var,
-        )
-        self._stop_spin.pack(side="left", padx=(4, 0))
-
-        self._charge_hint = widgets.Hint(outer, palette=p)
-        self._charge_hint.pack(fill="x", pady=(2, 0))
-
-        self._apply_charge_button = ttk.Button(
-            outer, text="Apply charge setting", command=self._on_apply_charge
-        )
-        self._apply_charge_button.pack(anchor="w", pady=(6, 8))
-
-        ttk.Separator(outer).pack(fill="x", pady=4)
-
-        # -- status --------------------------------------------------------
-        ttk.Label(outer, text="Status", font=("Segoe UI", 10, "bold")).pack(anchor="w")
-        status_frame = ttk.Frame(outer)
-        status_frame.pack(anchor="w", fill="x", pady=(2, 6))
-        self._status_label = ttk.Label(
-            status_frame, textvariable=self._status_var, justify="left", wraplength=400
-        )
-        self._status_label.pack(anchor="w")
-
-        # -- options -------------------------------------------------------
-        options = ttk.Frame(outer)
-        options.pack(anchor="w", fill="x")
-        ttk.Checkbutton(
-            options,
-            text="Re-apply saved settings when the app starts",
-            variable=self._startup_var,
-            command=self._on_toggle_startup,
-        ).pack(anchor="w")
-        ttk.Checkbutton(
-            options,
-            text="Re-apply when AC power changes",
-            variable=self._reapply_var,
-            command=self._on_toggle_reapply,
-        ).pack(anchor="w")
-
-        password_row = ttk.Frame(outer)
-        password_row.pack(anchor="w", fill="x", pady=(6, 0))
-        ttk.Label(password_row, text="BIOS password").pack(side="left")
-        self._password_entry = ttk.Entry(
-            password_row, textvariable=self._password_var, show="*", width=18
-        )
-        self._password_entry.pack(side="left", padx=(6, 6))
-        self._password_entry.bind("<Return>", lambda _event: self._on_password_set())
-        ttk.Button(password_row, text="Use", width=6, command=self._on_password_set).pack(
-            side="left"
-        )
-        ttk.Label(
-            outer,
-            text="Only needed if the BIOS has a password. Kept in memory for this "
-                 "session and never written to disk.",
-            wraplength=400,
+        # The error/status surface. G-Helper uses a message box; a permanent line
+        # is better for this app because most messages are informational read-back
+        # confirmations, and errors must stay visible while the poll continues.
+        self._message_var = tk.StringVar(value="")
+        self._message_label = tk.Label(
+            panel,
+            textvariable=self._message_var,
+            bg=p.form_back,
+            fg=p.fore_dim,
+            font=("Segoe UI", 8),
+            anchor="w",
             justify="left",
-            foreground="#666666",
-        ).pack(anchor="w", pady=(2, 6))
-
-        # -- actions -------------------------------------------------------
-        actions = ttk.Frame(outer)
-        actions.pack(anchor="w", fill="x", pady=(4, 0))
-        ttk.Button(actions, text="Refresh", command=self._refresh_async).pack(side="left")
-        ttk.Button(actions, text="Doctor report", command=self._show_doctor).pack(
-            side="left", padx=6
+            wraplength=OPTIONS_MESSAGE_RECT.width,
         )
-        ttk.Button(actions, text="Diagnose WMI", command=self._show_diagnosis).pack(side="left")
-        ttk.Button(actions, text="Apply saved", command=self._on_apply_saved).pack(
-            side="left", padx=6
-        )
-        self._update_button = ttk.Button(
-            actions, text="Check for updates", command=self._on_check_updates
-        )
-        self._update_button.pack(side="left", padx=(6, 0))
+        self._place(self._message_label, OPTIONS_MESSAGE_RECT)
 
-        self._message_label = ttk.Label(
-            outer, textvariable=self._message_var, wraplength=400, justify="left"
+    def _build_version(self, panel) -> None:
+        tk = self.tk
+        p = self.palette
+        self._version_label = tk.Label(
+            panel,
+            text=f"v{C.APP_VERSION}",
+            bg=p.form_back,
+            fg=p.fore_main,
+            font=("Segoe UI", 9),
+            anchor="w",
+            padx=5,
         )
-        self._message_label.pack(anchor="w", pady=(8, 0))
+        self._place(self._version_label, VERSION_LABEL_RECT)
 
-        # Built lazily: whether we need administrator rights is only known after
-        # the first capability probe, and probing here would freeze the window
-        # before it ever appeared.
-        self._elevate_frame = ttk.Frame(outer)
+        # G-Helper's panelVersion docks small utility buttons on the right of the
+        # row. The port kept only the update check; the Doctor report, WMI
+        # diagnosis and BIOS password entry were deleted with it even though
+        # their code still worked. Four 140x40 buttons fit the same row.
+        specs = (
+            ("Doctor", self._show_doctor),
+            ("Diagnose", self._show_diagnosis),
+            ("BIOS pwd", self._on_password_set),
+            ("Updates", self._on_check_updates),
+        )
+        self._version_buttons: dict[str, widgets.ActionButton] = {}
+        for (caption, command), rect in zip(specs, VERSION_BUTTON_RECTS):
+            button = widgets.ActionButton(
+                panel,
+                palette=p,
+                text=caption,
+                command=command,
+                width=rect.width,
+                height=rect.height,
+                font_px=9,
+            )
+            self._place(button, rect)
+            self._version_buttons[caption] = button
+        self._update_button = self._version_buttons["Updates"]
 
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+    def _build_footer(self, panel) -> None:
+        p = self.palette
+        # G-Helper's three equal footer buttons. The port's middle button was
+        # "Refresh", which the five-second status poll already does; the slot
+        # goes back to the deleted "Apply saved" action instead.
+        specs = (
+            ("Reset to default", self._on_reset_default, "reset"),
+            ("Apply saved", self._on_apply_saved, "refresh"),
+            ("Quit", self._quit, "power"),
+        )
+        self._footer_buttons: dict[str, widgets.ActionButton] = {}
+        for (caption, command, icon), rect in zip(specs, footer_button_rects()):
+            button = widgets.ActionButton(
+                panel,
+                palette=p,
+                text=caption,
+                command=command,
+                width=rect.width,
+                height=rect.height,
+                icon=icon,
+            )
+            self._place(button, rect)
+            self._footer_buttons[caption] = button
+
+        # Shared hint line. G-Helper's sections have no subtitle row, but this
+        # project's honesty rules need somewhere to say "stored and read back" and
+        # to print thermal.py's mode descriptions, so it uses the footer's 20px
+        # bottom padding rather than changing the spec's geometry.
+        self._thermal_hint = widgets.Hint(panel, palette=p)
+        try:
+            self._thermal_hint.configure(
+                wraplength=FOOTER_HINT_RECT.width,
+                anchor="w",
+                justify="left",
+            )
+        except Exception:  # noqa: BLE001 - theming must never break the build
+            pass
+        self._place(self._thermal_hint, FOOTER_HINT_RECT)
 
     # -- elevation --------------------------------------------------------
     def _maybe_offer_elevation(self, caps) -> None:
@@ -447,6 +947,22 @@ class HelperWindow:
         ttk.Button(
             frame, text="Restart as administrator", command=self._on_elevate
         ).pack(anchor="w", pady=(4, 0))
+        self._grow_window_for_banner()
+
+    def _grow_window_for_banner(self) -> None:
+        """Make room for the conditional elevation banner.
+
+        The ported layout is exactly 786px tall, so clipping the banner would
+        silently remove the only way to fix a firmware access-denied state. Only
+        the abnormal case grows the window.
+        """
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        try:
+            root.geometry(f"{CLIENT_WIDTH}x{CLIENT_HEIGHT + ELEVATION_BANNER_HEIGHT}")
+        except Exception:  # noqa: BLE001 - window may be closing
+            pass
 
     def _on_elevate(self) -> None:
         """Re-launch this window raised, then close the current one."""
@@ -488,14 +1004,6 @@ class HelperWindow:
         # The raised copy owns the controls now; this one steps aside.
         self._quit()
 
-    def _header_text(self) -> str:
-        model = self.service.model
-        if model:
-            return model
-        if self.service.is_dell is False:
-            return "Not a Dell system (monitoring only)"
-        return "System"
-
     def _update_privilege_label(self) -> None:
         """Show elevation state **and which path a write will take**.
 
@@ -509,22 +1017,23 @@ class HelperWindow:
         guessing from the elevation bit alone.
         """
         elevated = self._elevated_state()
+        dark = bool(getattr(self.palette, "dark", True))
         if elevated is True:
             text = "administrator: yes (settings are written directly)"
-            colour = "#3c763d"
+            colour = "#6fdc6f" if dark else "#3c763d"
         elif self._helper_state():
             text = (
                 "administrator: no -- changes will be made through the installed "
                 "privileged helper (no UAC prompt)."
             )
-            colour = "#8a6d3b"
+            colour = "#e0a800" if dark else "#8a6d3b"
         elif elevated is False:
             text = (
                 "administrator: NO -- BIOS and thermal writes will be refused. "
                 "Restart the app and accept the prompt, or install the privileged "
                 "helper with 'xps-helper helper --install'."
             )
-            colour = "#a94442"
+            colour = "#ff6b6b" if dark else "#a94442"
         else:
             text = "administrator: unknown"
             colour = self.palette.fore_dim
@@ -589,6 +1098,7 @@ class HelperWindow:
             except Exception:  # noqa: BLE001
                 pass
 
+    # -- capability-driven control states ---------------------------------
     def _apply_capabilities(self, caps) -> None:
         """Disable options the firmware does not support, once we know.
 
@@ -604,8 +1114,7 @@ class HelperWindow:
         # The Performance profile group has been removed. It controlled the same
         # firmware setting as the Thermal mode group, but only over the
         # ThermalManagement BIOS attribute, which many models (including this
-        # XPS 13 7390) do not expose. supports_thermal is deliberately ignored
-        # now that there is no group to enable or disable.
+        # XPS 13 7390) do not expose.
         #
         # Charge enablement must account for the privileged helper. The capability
         # probe runs in *this* process; unelevated, the firmware refuses it and it
@@ -622,10 +1131,11 @@ class HelperWindow:
         if caps.supports_charge is False and not helper_path:
             self._charge_can_change = False
             self._disable_group(self._charge_buttons)
-            self._apply_charge_button.configure(state="disabled")
+            self._set_charge_actions_enabled(False)
         elif caps.charge_modes:
             self._charge_can_change = True
             self._enable_only(self._charge_buttons, caps.charge_modes)
+            self._set_charge_actions_enabled(True)
         elif helper_path:
             # The probe could not see the charge attribute, but the helper will do
             # the write elevated. Keep every mode selectable rather than inventing
@@ -636,6 +1146,7 @@ class HelperWindow:
                     button.set_enabled(True)
                 except Exception:  # noqa: BLE001
                     pass
+            self._set_charge_actions_enabled(True)
         # Otherwise supports_charge is None (unknown): fail open and leave the
         # buttons as they are, exactly as before.
 
@@ -649,6 +1160,27 @@ class HelperWindow:
             self._logged_capability_notes = list(caps.notes)
             for note in caps.notes:
                 log.info("capability: %s", note)
+
+    def _set_charge_actions_enabled(self, enabled: bool) -> None:
+        """Enable/disable the write affordances without touching the threshold rule.
+
+        The sliders and Apply are only meaningful in Custom mode, so the final
+        state is decided by :meth:`_update_threshold_state`; this only carries the
+        capability verdict. Called with the rest of the group so an absent
+        attribute cannot leave a live Apply button behind.
+        """
+        if enabled:
+            return
+        for widget in (
+            getattr(self, "_start_slider", None),
+            getattr(self, "_stop_slider", None),
+            getattr(self, "_battery_full_button", None),
+            getattr(self, "_apply_charge_button", None),
+        ):
+            try:
+                widget.set_enabled(False)
+            except Exception:  # noqa: BLE001 - widget may not exist yet
+                pass
 
     def _disable_group(self, buttons) -> None:
         """Disable every ModeButton in a group."""
@@ -685,13 +1217,25 @@ class HelperWindow:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _set_thermal_hint(self, text: str) -> None:
+    def _set_header_value(self, header, text: str) -> None:
+        """Update a header's right-hand value label, tolerating a closing window."""
+        if header is None:
+            return
         try:
-            self._thermal_hint.set_text(text)
+            header.set_value(text)
+        except Exception:  # noqa: BLE001 - the window may be gone
+            pass
+
+    def _set_thermal_hint(self, text: str) -> None:
+        hint = getattr(self, "_thermal_hint", None)
+        if hint is None:
+            return
+        try:
+            hint.set_text(text)
         except Exception:  # noqa: BLE001
             pass
 
-    # -- selection handlers ------------------------------------------------
+    # -- thermal selection -------------------------------------------------
     def _select_and_apply_thermal(self, name: str) -> None:
         """Apply a thermal mode from a button click.
 
@@ -717,7 +1261,6 @@ class HelperWindow:
             except Exception:  # noqa: BLE001
                 pass
 
-    # -- thermal mode (Dell ACPI-WMI) -------------------------------------
     def _on_thermal_mode_selected(self, target: str | None = None) -> None:
         """Apply a thermal mode, reverting the display if it is refused.
 
@@ -846,6 +1389,18 @@ class HelperWindow:
             self._thermal_polls_since_read = polls
 
     # -- state sync -------------------------------------------------------
+    def _update_charge_headers(self, config: ChargeConfig | None) -> None:
+        """Charge panel header value: the active configuration.
+
+        G-Helper prints the active mode in the section header rather than in a
+        separate row, so this is the whole charge "table". The battery panel's
+        header carries the battery summary instead (:func:`battery_header_text`);
+        it used to mirror this text, which left the port with no battery state at
+        all once the status table was dropped.
+        """
+        text = charge_config_text(config)
+        self._set_header_value(getattr(self, "_charge_header", None), text)
+
     def _show_charge_config(self, config: ChargeConfig) -> None:
         """Render a charge configuration as the selected state.
 
@@ -857,74 +1412,149 @@ class HelperWindow:
         self._charge_var.set(config.mode.value)
         self._mark_selected(self._charge_buttons, config.mode)
         if config.start is not None:
-            self._charge_start_var.set(str(config.start))
+            try:
+                self._start_slider.set(int(config.start))
+            except Exception:  # noqa: BLE001 - widget may be gone
+                pass
         if config.stop is not None:
-            self._charge_stop_var.set(str(config.stop))
+            try:
+                self._stop_slider.set(int(config.stop))
+            except Exception:  # noqa: BLE001
+                pass
+        self._update_charge_headers(config)
         self._update_hints()
         self._update_threshold_state()
 
     def _sync_from_service(self) -> None:
         settings = self.service.settings
         charge = settings.as_charge_config()
+        # Reset-to-default rewrites these two settings, so the checkboxes must
+        # follow what is stored rather than keep whatever was last clicked.
+        for variable, value in (
+            (getattr(self, "_startup_var", None), settings.apply_profile_on_startup),
+            (getattr(self, "_reapply_var", None), settings.reapply_on_power_change),
+        ):
+            try:
+                if variable is not None:
+                    variable.set(bool(value))
+            except Exception:  # noqa: BLE001 - widget may be closing
+                pass
+        self._update_charge_headers(charge)
         if charge is not None:
             self._confirmed_charge = charge
             self._show_charge_config(charge)
             return
+        self._charge_var.set("")
+        self._last_charge_hint = None
         self._update_hints()
         self._update_threshold_state()
 
     def _update_hints(self) -> None:
-        """Show the selected charge mode's description."""
+        """Show the selected charge mode's description.
+
+        The hint line is shared with the thermal description. Only rewrite it when
+        the charge mode actually changed, so a periodic status poll cannot erase a
+        thermal hint (e.g. the mode just read back from firmware) every five
+        seconds.
+        """
         mode = ChargeMode.from_token(self._charge_var.get())
-        self._charge_hint.set_text(mode.description if mode else "")
+        text = mode.description if mode else ""
+        if text == getattr(self, "_last_charge_hint", None):
+            return
+        self._last_charge_hint = text
+        self._set_thermal_hint(text)
 
     def _update_threshold_state(self) -> None:
-        """Show the custom thresholds only when Custom is the selected mode.
+        """Enable the custom thresholds and Apply only in Custom mode.
 
-        They were previously disabled rather than hidden, which left two dead
-        spinboxes and their labels on screen for every other mode. The values are
-        meaningless unless Custom is in play, so they are removed from the layout
-        instead of being greyed out.
+        Both sliders and the Apply action stay visible at all times -- the panel
+        geometry is G-Helper's -- but only Custom lets them take input. They are
+        additionally gated on a write route: when the capability probe says the
+        firmware is unwritable and no helper can perform the write, a live Apply
+        button would only produce a raw error.
 
-        The controls are enabled only while a write has a route (elevation or the
-        privileged helper). ``_apply_capabilities`` used to disable the Apply
-        button and this method immediately re-enabled it for Custom, which made
-        the capability state depend on click order.
+        ``_charge_can_change`` defaults to True (fail open) until a probe says
+        otherwise; the capability path disables the actions explicitly.
         """
         mode = ChargeMode.from_token(self._charge_var.get())
         wants_thresholds = bool(mode is not None and mode.needs_thresholds)
         writable = bool(getattr(self, "_charge_can_change", True))
+        custom = wants_thresholds and writable
 
-        for widget in (self._start_spin, self._stop_spin):
+        for widget in (
+            getattr(self, "_start_slider", None),
+            getattr(self, "_stop_slider", None),
+            getattr(self, "_apply_charge_button", None),
+        ):
             try:
-                widget.configure(
-                    state="normal" if (wants_thresholds and writable) else "disabled"
-                )
-            except Exception:  # noqa: BLE001
+                widget.set_enabled(custom)
+            except Exception:  # noqa: BLE001 - window may be closing
                 pass
-
         try:
-            if wants_thresholds:
-                # Re-pack in its original position: pack_forget then pack would
-                # otherwise append it after the hint and the apply button.
-                self._thresholds_frame.pack(
-                    fill="x", pady=(2, 2), before=self._charge_hint
-                )
-                self._apply_charge_button.pack(anchor="w", pady=(6, 8), before=self._charge_hint)
-            else:
-                self._thresholds_frame.pack_forget()
-                self._apply_charge_button.pack_forget()
-        except Exception:  # noqa: BLE001 - window may be closing
+            self._battery_full_button.set_enabled(writable)
+        except Exception:  # noqa: BLE001
             pass
 
-        self._apply_charge_button.configure(
-            state="normal" if (wants_thresholds and writable) else "disabled"
+    def _on_threshold_slider(self) -> None:
+        """Preview the Custom thresholds; nothing is written until Apply.
+
+        The slider fires continuously while dragging. Custom mode needs two
+        coherent numbers, so the Apply action commits them and the service
+        verifies the read-back. Writing per drag event would mean a firmware
+        write per pixel.
+        """
+        start_slider = getattr(self, "_start_slider", None)
+        stop_slider = getattr(self, "_stop_slider", None)
+        if start_slider is None or stop_slider is None:
+            return
+        try:
+            start, stop = start_slider.get(), stop_slider.get()
+        except Exception:  # noqa: BLE001 - widget may be disabled or gone
+            return
+        self._set_thermal_hint(
+            f"Custom thresholds: {start}–{stop} % (not stored yet; click Apply)."
         )
 
+    def _on_charge_full(self) -> None:
+        """G-Helper's ``buttonBatteryFull``: set the limit to 100 % (Standard)."""
+        self._select_charge_mode(ChargeMode.STANDARD)
+
+    def _on_reset_default(self) -> None:
+        """G-Helper's "Reset to default": clear saved app settings and re-read.
+
+        It deliberately does not write the firmware: the packages' promise is that
+        a write is only made when the user asks for one, so "default" here means
+        the app's saved preferences, not an unseen BIOS change.
+        """
+        try:
+            self.service.update_settings(
+                profile=None,
+                charge_mode=None,
+                charge_start=None,
+                charge_stop=None,
+                apply_profile_on_startup=False,
+                apply_charge_on_startup=False,
+                reapply_on_power_change=False,
+            )
+        except XpsHelperError as exc:
+            self._report_error(exc)
+            return
+        self._confirmed_charge = None
+        self._sync_from_service()
+        self._refresh_async()
+        self._set_message("Saved settings reset to defaults.", severity="ok")
+
+    # -- status -----------------------------------------------------------
     def _apply_status(self, status: SystemStatus) -> None:
-        self._status_var.set("\n".join(f"{label}: {value}" for label, value in status_rows(status)))
         self._apply_capabilities(status.capabilities)
         self._maybe_offer_elevation(status.capabilities)
+
+        # The performance header prints the hottest readable sensor, like
+        # G-Helper's CPU-temp value; "—" when no sensor source is available.
+        self._set_header_value(
+            getattr(self, "_performance_header", None),
+            hottest_temperature_text(status),
+        )
 
         profile = status.profile
         if profile is not None:
@@ -934,8 +1564,17 @@ class HelperWindow:
             self._confirmed_charge = charge
             self._show_charge_config(charge)
         else:
+            self._update_charge_headers(None)
             self._update_hints()
             self._update_threshold_state()
+
+        # The battery panel's header is where G-Helper shows the battery summary
+        # (percent, AC state, health). The port had a separate status table for
+        # this; with the table gone the header is the only place it can live.
+        self._set_header_value(
+            getattr(self, "_battery_header", None),
+            battery_header_text(status.battery),
+        )
         if self.tray is not None:
             self.tray.update_profile(profile)
 
@@ -953,10 +1592,28 @@ class HelperWindow:
         self._maybe_refresh_thermal()
 
     def _set_message(self, text: str, *, severity: str = "info") -> None:
-        colours = {"info": "#333333", "warn": "#8a6d3b", "error": "#a94442", "ok": "#3c763d"}
-        self._message_var.set(text)
+        """Write the permanent status/error line above the version row."""
+        dark = bool(getattr(self.palette, "dark", True))
+        if dark:
+            colours = {
+                "info": self.palette.fore_dim,
+                "warn": "#e0a800",
+                "error": "#ff6b6b",
+                "ok": "#6fdc6f",
+            }
+        else:
+            colours = {
+                "info": "#333333",
+                "warn": "#8a6d3b",
+                "error": "#a94442",
+                "ok": "#3c763d",
+            }
         try:
-            self._message_label.configure(foreground=colours.get(severity, "#333333"))
+            self._message_var.set(text)
+        except Exception:  # noqa: BLE001 - window may be closing
+            return
+        try:
+            self._message_label.configure(foreground=colours.get(severity, colours["info"]))
         except Exception:  # noqa: BLE001
             pass
 
@@ -1162,7 +1819,7 @@ class HelperWindow:
         this method, one per caller, and the later one silently won -- so the
         buttons raised ``'str' object has no attribute 'value'``.
 
-        A mode that needs thresholds (Custom) only reveals the threshold fields
+        A mode that needs thresholds (Custom) only reveals the threshold controls
         here; Apply is a separate click, so marking it selected is honest. Any
         other mode is applied immediately, and is marked selected only after the
         write succeeds -- the old code marked the click before trying, so a
@@ -1192,9 +1849,9 @@ class HelperWindow:
         start = stop = None
         if mode.needs_thresholds:
             try:
-                start = int(self._charge_start_var.get())
-                stop = int(self._charge_stop_var.get())
-            except ValueError:
+                start = int(self._start_slider.get())
+                stop = int(self._stop_slider.get())
+            except (TypeError, ValueError):
                 self._set_message("Thresholds must be whole numbers.", severity="error")
                 return
 
@@ -1243,6 +1900,14 @@ class HelperWindow:
         self._refresh_async()
 
     def _on_apply_saved(self) -> None:
+        """Re-apply the saved settings through the service, then refresh.
+
+        Restored from the pre-port window: the action is a write, so it goes
+        through the worker slot and reports each result message the service
+        returned. "Nothing saved to apply." is the service's own way of saying
+        the click was a no-op, so it is echoed rather than hidden.
+        """
+
         def work():
             return self.service.apply_saved()
 
@@ -1257,19 +1922,33 @@ class HelperWindow:
         self._run_async(work, done)
 
     def _on_toggle_startup(self) -> None:
+        """Persist "Start with Windows" (apply saved profile at login)."""
         try:
-            self.service.update_settings(apply_profile_on_startup=self._startup_var.get())
+            self.service.update_settings(
+                apply_profile_on_startup=self._startup_var.get()
+            )
         except XpsHelperError as exc:
             self._report_error(exc)
 
     def _on_toggle_reapply(self) -> None:
+        """Persist "Reapply on power change"."""
         try:
-            self.service.update_settings(reapply_on_power_change=self._reapply_var.get())
+            self.service.update_settings(
+                reapply_on_power_change=self._reapply_var.get()
+            )
         except XpsHelperError as exc:
             self._report_error(exc)
 
     def _on_password_set(self) -> None:
-        password = self._password_var.get()
+        """Accept (or clear) the BIOS password, then re-probe capabilities.
+
+        Password-protected firmware refuses every write without this, so it is a
+        prerequisite for the charge and thermal controls rather than a nicety.
+        Cancelling the prompt is "no change", not "clear the password".
+        """
+        password = ask_bios_password(getattr(self, "root", None))
+        if password is None:
+            return
         control = self.service.control
         if hasattr(control, "bios_password"):
             control.bios_password = password or None
@@ -1287,16 +1966,21 @@ class HelperWindow:
         if isinstance(error, XpsHelperError):
             message = str(error)
             # Point at the deep diagnostic when the problem is the BIOS interface
-            # itself: that report says exactly why it was not found.
+            # itself: the CLI report says exactly why it was not found.
             if "BIOSAttributeInterface" in message or "Cannot change settings" in message:
-                message += "  Use 'Diagnose WMI' for a detailed report."
+                message += "  Use 'xps-helper diagnose-wmi' for a detailed report."
             self._set_message(message, severity="error")
         else:
             self._set_message(f"Unexpected error: {error}", severity="error")
         log.warning("operation failed: %s", error)
 
     def _show_text_window(self, title: str, text: str) -> None:
-        """Display a block of monospace text in a scrollable window."""
+        """Display a block of monospace text in a scrollable popup.
+
+        Restored because the Doctor report and the WMI diagnosis are multi-screen
+        reports: a message line cannot carry them, and the old window opened them
+        in exactly this scrolling text view.
+        """
         popup = self.tk.Toplevel(self.root)
         popup.title(title)
         popup.geometry("860x600")
@@ -1324,7 +2008,7 @@ class HelperWindow:
 
         def done(result, error) -> None:
             try:
-                self._update_button.configure(state="normal")
+                self._update_button.set_enabled(True)
             except Exception:  # noqa: BLE001
                 pass
             if error is not None:
@@ -1354,13 +2038,14 @@ class HelperWindow:
                 )
 
         try:
-            self._update_button.configure(state="disabled")
+            self._update_button.set_enabled(False)
         except Exception:  # noqa: BLE001
             pass
         self._set_message("Checking for updates...", severity="info")
         self._run_read(updates.check, done)
 
     def _show_doctor(self) -> None:
+        """Run the full doctor report off the UI thread and show it."""
         from ..doctor import run_doctor
 
         def work():

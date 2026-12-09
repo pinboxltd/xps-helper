@@ -1,4 +1,4 @@
-"""Tests for the GUI's capability-driven control states.
+"""Behaviour tests for the GUI, display-free.
 
 The bug these guard against was found from a screenshot of the real window on an
 XPS 13 7390 2-in-1: every thermal radio button was enabled and clickable on a
@@ -8,8 +8,9 @@ never taken effect.
 
 Deliberately no real Tk objects: creating a Tk root needs a display and a
 correctly configured Tcl library, which makes a test suite platform-dependent.
-The widget interaction is one ``configure(state=...)`` call per button, so a
-stand-in records exactly what the real widget would have been told.
+Every widget interaction goes through the small stand-ins below, which mirror
+the ``gui.widgets`` API (``set_enabled`` / ``set_selected`` / ``set_value`` /
+``get`` / ``set``) rather than the old ttk ``configure``.
 """
 
 from __future__ import annotations
@@ -24,16 +25,23 @@ from xpshelper.gui.app import (
     THERMAL_MODE_ORDER,
     THERMAL_MODE_REFRESH_POLLS,
     HelperWindow,
+    battery_header_text,
+    hottest_temperature_text,
 )
 from xpshelper.model import (
+    BatteryStatus,
     Capabilities,
     ChargeConfig,
     ChargeMode,
     SystemStatus,
+    TemperatureReading,
     ThermalProfile,
 )
 
 
+# ---------------------------------------------------------------------------
+# Stand-ins for the real themed widgets
+# ---------------------------------------------------------------------------
 class FakeWidget:
     """Records the options ``configure`` was called with."""
 
@@ -65,12 +73,7 @@ class FakeWidget:
 
 
 class FakeButton(FakeWidget):
-    """Stand-in for :class:`xpshelper.gui.widgets.ModeButton`.
-
-    The real widget draws on a Canvas, so it needs a Tk root. These tests stay
-    display-free by recording the same calls, and mirror the real API
-    (``set_enabled`` / ``set_selected``) rather than the old ttk ``configure``.
-    """
+    """Stand-in for ``widgets.ModeButton`` / ``widgets.ActionButton``."""
 
     def __init__(self, text: str = "") -> None:
         super().__init__(text=text, state="normal")
@@ -102,7 +105,81 @@ class FakeButton(FakeWidget):
         pass
 
 
-def _window(caps, *, elevated: bool | None = False, helper: bool = False) -> SimpleNamespace:
+class FakeSlider(FakeWidget):
+    """Stand-in for ``widgets.Slider`` (``get`` / ``set`` / ``set_enabled``)."""
+
+    def __init__(self, value: int = 0) -> None:
+        super().__init__(state="normal")
+        self._value = int(value)
+        self._enabled = True
+
+    def get(self) -> int:
+        return self._value
+
+    def set(self, value) -> None:
+        self._value = int(value)
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = bool(enabled)
+        self.options["state"] = "normal" if enabled else "disabled"
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+
+class FakeHeader(FakeWidget):
+    """Stand-in for ``widgets.PanelHeader`` (``set_value``)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.value: str | None = None
+
+    def set_value(self, value: str) -> None:
+        self.value = str(value)
+        self.options["value"] = str(value)
+
+
+class _StringVar:
+    """Minimal stand-in for a tk StringVar."""
+
+    def __init__(self, value: str = "") -> None:
+        self.value = value
+
+    def set(self, value) -> None:
+        self.value = value
+
+    def get(self) -> str:
+        return self.value
+
+
+class _BoolVar:
+    """Minimal stand-in for a tk BooleanVar."""
+
+    def __init__(self, value: bool = False) -> None:
+        self.value = bool(value)
+
+    def set(self, value) -> None:
+        self.value = bool(value)
+
+    def get(self) -> bool:
+        return self.value
+
+
+def _states(buttons) -> dict:
+    return {key: button.state for key, button in buttons.items()}
+
+
+def _selected(buttons) -> set:
+    return {key for key, button in buttons.items() if button.selected}
+
+
+# ---------------------------------------------------------------------------
+# Capability-driven charge enable/disable
+# ---------------------------------------------------------------------------
+def _capability_window(
+    *, elevated: bool | None = False, helper: bool = False
+) -> SimpleNamespace:
     """A stand-in exposing only what ``_apply_capabilities`` touches.
 
     ``elevated`` / ``helper`` model the two ways a write can have a route: this
@@ -110,39 +187,37 @@ def _window(caps, *, elevated: bool | None = False, helper: bool = False) -> Sim
     to "no route", which is the state the pre-existing tests describe.
     """
     window = SimpleNamespace(
-        _profile_buttons={p: FakeButton(p.label) for p in ThermalProfile},
         _charge_buttons={m: FakeButton(m.label) for m in ChargeMode},
-        _profile_hint=FakeWidget(text=""),
-        _apply_charge_button=FakeButton("Apply charge setting"),
+        _apply_charge_button=FakeButton("Apply"),
+        _battery_full_button=FakeButton("100 %"),
+        _start_slider=FakeSlider(60),
+        _stop_slider=FakeSlider(80),
         _charge_can_change=True,
     )
     window._elevated_state = lambda: elevated
     window._helper_state = lambda: helper
-    # Bind the real implementations so the test exercises production logic.
-    window._disable_group = HelperWindow._disable_group.__get__(window)
-    window._enable_only = HelperWindow._enable_only.__get__(window)
-    window._mark_selected = HelperWindow._mark_selected.__get__(window)
-    window._apply_capabilities = HelperWindow._apply_capabilities.__get__(window)
+    for name in (
+        "_disable_group",
+        "_enable_only",
+        "_mark_selected",
+        "_set_charge_actions_enabled",
+        "_apply_capabilities",
+    ):
+        setattr(window, name, getattr(HelperWindow, name).__get__(window))
     return window
 
 
-def _states(buttons) -> dict:
-    return {key: button.state for key, button in buttons.items()}
-
-
-# ---------------------------------------------------------------------------
-# Thermal
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# Charge
-# ---------------------------------------------------------------------------
-def test_absent_charge_attribute_disables_charge_controls():
+def test_absent_charge_attribute_disables_all_charge_controls():
     caps = Capabilities(control_backend="wmi-bios", supports_charge=False)
-    window = _window(caps)
+    window = _capability_window()
     window._apply_capabilities(caps)
 
     assert set(_states(window._charge_buttons).values()) == {"disabled"}
     assert window._apply_charge_button.state == "disabled"
+    assert window._battery_full_button.state == "disabled"
+    assert window._start_slider.state == "disabled"
+    assert window._stop_slider.state == "disabled"
+    assert window._charge_can_change is False
 
 
 def test_supported_charge_modes_disable_only_the_rest():
@@ -151,7 +226,7 @@ def test_supported_charge_modes_disable_only_the_rest():
         supports_charge=True,
         charge_modes=(ChargeMode.STANDARD, ChargeMode.CUSTOM),
     )
-    window = _window(caps)
+    window = _capability_window()
     window._apply_capabilities(caps)
 
     states = _states(window._charge_buttons)
@@ -207,23 +282,24 @@ def test_service_still_works_when_support_is_unknown(monkeypatch):
 # ---------------------------------------------------------------------------
 # Dell ACPI-WMI thermal modes
 #
-# Added once the interface was reverse-engineered. The radios must reflect what the
-# firmware reports and must not present a mode the firmware does not offer.
+# The buttons must reflect what the firmware reports and must not present a mode
+# the firmware does not offer.
 # ---------------------------------------------------------------------------
 def _thermal_window() -> SimpleNamespace:
     """A stand-in exposing only what the thermal handlers touch."""
     window = SimpleNamespace(
-        _thermal_buttons={
-            name: FakeButton(name) for name in THERMAL_MODE_ORDER
-        },
+        _thermal_buttons={name: FakeButton(name) for name in THERMAL_MODE_ORDER},
         _thermal_hint=FakeWidget(text=""),
-        _thermal_var=SimpleNamespace(_value="", set=lambda v: None),
+        _thermal_var=_StringVar(""),
     )
-    window._enable_only = HelperWindow._enable_only.__get__(window)
-    window._mark_selected = HelperWindow._mark_selected.__get__(window)
-    window._set_thermal_hint = HelperWindow._set_thermal_hint.__get__(window)
-    window._set_thermal_detail = HelperWindow._set_thermal_detail.__get__(window)
-    window._apply_thermal_result = HelperWindow._apply_thermal_result.__get__(window)
+    for name in (
+        "_enable_only",
+        "_mark_selected",
+        "_set_thermal_hint",
+        "_set_thermal_detail",
+        "_apply_thermal_result",
+    ):
+        setattr(window, name, getattr(HelperWindow, name).__get__(window))
     return window
 
 
@@ -255,7 +331,12 @@ def test_modes_the_firmware_does_not_offer_are_disabled():
 def test_the_current_mode_is_selected_from_the_firmware_report():
     window = _thermal_window()
     selected = {}
-    window._thermal_var = SimpleNamespace(set=lambda v: selected.__setitem__("v", v))
+    window._thermal_var = _StringVar("")
+
+    def record(value) -> None:
+        selected["v"] = value
+
+    window._thermal_var.set = record
     window._apply_thermal_result(_thermal_tables(current=4))
     assert selected["v"] == "Quiet"
 
@@ -276,23 +357,10 @@ def test_thermal_order_covers_every_recovered_mode():
 # ---------------------------------------------------------------------------
 # Review finding 3.4: enablement and wording when the helper performs the write
 # ---------------------------------------------------------------------------
-class _StringVar:
-    """Minimal stand-in for a tk StringVar."""
-
-    def __init__(self, value: str = "") -> None:
-        self.value = value
-
-    def set(self, value) -> None:
-        self.value = value
-
-    def get(self) -> str:
-        return self.value
-
-
 def _privilege_line(elevated, helper) -> str:
     window = SimpleNamespace(
         _privilege_label=FakeWidget(text=""),
-        palette=SimpleNamespace(fore_dim="#777777"),
+        palette=SimpleNamespace(fore_dim="#777777", dark=True),
     )
     window._elevated_state = lambda: elevated
     window._helper_state = lambda: helper
@@ -334,17 +402,19 @@ def test_charge_controls_stay_enabled_when_the_helper_can_write():
     and their descriptions must therefore stay available.
     """
     caps = Capabilities(control_backend="none", supports_charge=False)
-    window = _window(caps, elevated=False, helper=True)
+    window = _capability_window(elevated=False, helper=True)
     window._apply_capabilities(caps)
 
     assert set(_states(window._charge_buttons).values()) == {"normal"}
     assert window._charge_can_change is True
+    # The write affordances must not have been latched off by the probe either.
+    assert window._battery_full_button.enabled is True
 
 
 def test_elevated_and_genuinely_absent_charge_attribute_is_still_disabled():
     """Elevation makes the probe trustworthy: a real absence must not be hidden."""
     caps = Capabilities(control_backend="wmi-bios", supports_charge=False)
-    window = _window(caps, elevated=True, helper=False)
+    window = _capability_window(elevated=True, helper=False)
     window._apply_capabilities(caps)
 
     assert set(_states(window._charge_buttons).values()) == {"disabled"}
@@ -415,32 +485,66 @@ def test_elevation_banner_is_still_offered_when_there_is_no_route():
         _on_elevate=lambda: None,
     )
     window._maybe_offer_elevation = HelperWindow._maybe_offer_elevation.__get__(window)
+    window._grow_window_for_banner = HelperWindow._grow_window_for_banner.__get__(window)
     window._maybe_offer_elevation(Capabilities())
 
     assert ttk.labels and ttk.buttons
 
 
+def test_elevation_banner_grows_the_window_so_it_cannot_be_clipped():
+    """The ported layout is exactly 786px tall; clipping would hide the fix."""
+    from xpshelper.gui import app as gui_app
+
+    root = SimpleNamespace(geometry=lambda value: grew.append(value))
+    grew: list[str] = []
+    window = SimpleNamespace(
+        ttk=_RecordingTtk(),
+        _elevated_state=lambda: False,
+        _helper_state=lambda: False,
+        _elevate_frame=SimpleNamespace(pack=lambda **_kwargs: None),
+        service=SimpleNamespace(control=SimpleNamespace(access_denied=lambda: True)),
+        _elevate_offered=False,
+        _on_elevate=lambda: None,
+        root=root,
+    )
+    window._maybe_offer_elevation = HelperWindow._maybe_offer_elevation.__get__(window)
+    window._grow_window_for_banner = HelperWindow._grow_window_for_banner.__get__(window)
+    window._maybe_offer_elevation(Capabilities())
+
+    assert grew == [f"{gui_app.CLIENT_WIDTH}x{gui_app.CLIENT_HEIGHT + gui_app.ELEVATION_BANNER_HEIGHT}"]
+
+
 # ---------------------------------------------------------------------------
 # Review finding 3.3: selection only follows a verified write
 # ---------------------------------------------------------------------------
-def _selected(buttons) -> set:
-    return {key for key, button in buttons.items() if button.selected}
-
-
 def _charge_window() -> tuple[SimpleNamespace, dict]:
-    calls: dict = {"messages": [], "errors": [], "refreshes": 0, "async": []}
+    """A stand-in exposing only what the charge handlers touch."""
+    calls: dict = {
+        "messages": [],
+        "errors": [],
+        "refreshes": 0,
+        "async": [],
+        "charge_calls": [],
+    }
+
+    def set_charge(mode, start=None, stop=None):
+        calls["charge_calls"].append((mode, start, stop))
+        return ChargeConfig(mode, start=start, stop=stop)
+
     window = SimpleNamespace(
         _charge_buttons={mode: FakeButton(mode.label) for mode in ChargeMode},
         _charge_var=_StringVar(ChargeMode.STANDARD.value),
-        _charge_start_var=_StringVar("60"),
-        _charge_stop_var=_StringVar("80"),
-        _charge_hint=FakeWidget(text=""),
+        _start_slider=FakeSlider(60),
+        _stop_slider=FakeSlider(80),
+        _charge_header=FakeHeader(),
+        _battery_header=FakeHeader(),
+        _apply_charge_button=FakeButton("Apply"),
+        _battery_full_button=FakeButton("100 %"),
+        _thermal_hint=FakeWidget(text=""),
         _confirmed_charge=ChargeConfig(ChargeMode.STANDARD),
         _charge_can_change=True,
         tray=None,
-        service=SimpleNamespace(
-            set_charge=lambda mode, start=None, stop=None: ChargeConfig(mode)
-        ),
+        service=SimpleNamespace(set_charge=set_charge),
         _update_hints=lambda: None,
         _update_threshold_state=lambda: None,
         _on_charge_mode_changed=lambda: None,
@@ -461,12 +565,26 @@ def _charge_window() -> tuple[SimpleNamespace, dict]:
     window._run_async = run_async
     for name in (
         "_mark_selected",
+        "_set_header_value",
+        "_set_thermal_hint",
+        "_update_charge_headers",
         "_show_charge_config",
         "_restore_charge_state",
         "_select_charge_mode",
         "_on_apply_charge",
+        "_on_charge_full",
     ):
         setattr(window, name, getattr(HelperWindow, name).__get__(window))
+    return window, calls
+
+
+def _custom_charge_window() -> tuple[SimpleNamespace, dict]:
+    window, calls = _charge_window()
+    # Custom mode is the only path that uses the threshold state machine, so the
+    # real implementation is bound instead of the stub.
+    window._update_threshold_state = HelperWindow._update_threshold_state.__get__(window)
+    window._on_charge_mode_changed = HelperWindow._on_charge_mode_changed.__get__(window)
+    window._on_threshold_slider = HelperWindow._on_threshold_slider.__get__(window)
     return window, calls
 
 
@@ -512,6 +630,102 @@ def test_a_charge_write_that_never_starts_reverts_the_click():
     assert window._charge_var.get() == ChargeMode.STANDARD.value
 
 
+def test_a_non_custom_charge_click_applies_immediately():
+    window, calls = _charge_window()
+    window._select_charge_mode(ChargeMode.ADAPTIVE.value)
+
+    assert calls["async"], "a mode that needs no thresholds must be written at once"
+    work, _done = calls["async"][-1]
+    work()  # the worker thread's body is what reaches the firmware
+    assert calls["charge_calls"][-1] == (ChargeMode.ADAPTIVE, None, None)
+
+
+# ---------------------------------------------------------------------------
+# Custom charge mode: thresholds are revealed and applied explicitly
+# ---------------------------------------------------------------------------
+def test_selecting_custom_reveals_the_thresholds_and_apply_without_writing():
+    window, calls = _custom_charge_window()
+    window._start_slider.set_enabled(False)
+    window._stop_slider.set_enabled(False)
+    window._apply_charge_button.set_enabled(False)
+
+    window._select_charge_mode(ChargeMode.CUSTOM.value)
+
+    assert _selected(window._charge_buttons) == {ChargeMode.CUSTOM}
+    assert window._start_slider.enabled is True
+    assert window._stop_slider.enabled is True
+    assert window._apply_charge_button.enabled is True
+    # Custom is applied with the explicit Apply action, never on selection.
+    assert calls["async"] == []
+    assert calls["charge_calls"] == []
+
+
+def test_custom_apply_sends_both_threshold_values():
+    window, calls = _custom_charge_window()
+    window._select_charge_mode(ChargeMode.CUSTOM.value)
+    window._start_slider.set(55)
+    window._stop_slider.set(70)
+
+    window._on_apply_charge()
+
+    work, done = calls["async"][-1]
+    result = work()
+    assert calls["charge_calls"][-1] == (ChargeMode.CUSTOM, 55, 70)
+
+    done(result, None)
+    assert _selected(window._charge_buttons) == {ChargeMode.CUSTOM}
+    assert "Custom" in calls["messages"][-1][1]
+
+
+def test_apply_and_thresholds_are_disabled_when_writing_is_impossible():
+    window, _calls = _custom_charge_window()
+    window._charge_can_change = False
+    window._charge_var.set(ChargeMode.CUSTOM.value)
+
+    window._update_threshold_state()
+
+    assert window._start_slider.enabled is False
+    assert window._stop_slider.enabled is False
+    assert window._apply_charge_button.enabled is False
+    assert window._battery_full_button.enabled is False
+
+
+def test_a_base_mode_leaves_the_custom_apply_disabled():
+    window, _calls = _custom_charge_window()
+    window._charge_var.set(ChargeMode.STANDARD.value)
+
+    window._update_threshold_state()
+
+    assert window._start_slider.enabled is False
+    assert window._stop_slider.enabled is False
+    assert window._apply_charge_button.enabled is False
+    # Standard/100 % remains available outside Custom mode.
+    assert window._battery_full_button.enabled is True
+
+
+def test_the_battery_panels_100_percent_button_requests_standard_mode():
+    window, calls = _charge_window()
+    window._on_charge_full()
+
+    work, _done = calls["async"][-1]
+    work()
+    assert calls["charge_calls"][-1][0] is ChargeMode.STANDARD
+    assert window._charge_var.get() == ChargeMode.STANDARD.value
+
+
+def test_threshold_slider_drag_does_not_write_until_apply():
+    """The slider fires continuously; writing per event would hammer the firmware."""
+    window, calls = _custom_charge_window()
+    window._on_threshold_slider()
+
+    assert calls["charge_calls"] == []
+    assert "not stored yet" in window._thermal_hint.text
+    assert "click Apply" in window._thermal_hint.text
+
+
+# ---------------------------------------------------------------------------
+# Thermal clicks: apply, verify, revert (review finding 3.3)
+# ---------------------------------------------------------------------------
 def _thermal_click_window() -> tuple[SimpleNamespace, dict]:
     calls: dict = {"messages": [], "refreshes": 0, "async": []}
     window = SimpleNamespace(
@@ -546,7 +760,7 @@ def _thermal_click_window() -> tuple[SimpleNamespace, dict]:
 
 
 def test_a_thermal_click_is_not_marked_selected_before_the_firmware_confirms():
-    window, calls = _thermal_click_window()
+    window, _calls = _thermal_click_window()
 
     window._select_and_apply_thermal("Quiet")
     assert window._thermal_buttons["Quiet"].selected is False
@@ -635,11 +849,13 @@ def test_thermal_re_reads_can_be_disabled_for_tests():
     assert len(reads) == 1
 
 
-def test_a_status_refresh_schedules_the_periodic_thermal_read():
+def _status_window() -> tuple[SimpleNamespace, list[int]]:
     window = SimpleNamespace(
-        _status_var=_StringVar(""),
         _apply_capabilities=lambda caps: None,
         _maybe_offer_elevation=lambda caps: None,
+        _performance_header=FakeHeader(),
+        _battery_header=FakeHeader(),
+        _update_charge_headers=lambda config: None,
         _update_hints=lambda: None,
         _update_threshold_state=lambda: None,
         tray=None,
@@ -647,11 +863,86 @@ def test_a_status_refresh_schedules_the_periodic_thermal_read():
     )
     calls: list[int] = []
     window._maybe_refresh_thermal = lambda: calls.append(1)
+    window._set_header_value = HelperWindow._set_header_value.__get__(window)
     window._apply_status = HelperWindow._apply_status.__get__(window)
+    return window, calls
+
+
+def test_a_status_refresh_schedules_the_periodic_thermal_read():
+    window, calls = _status_window()
 
     window._apply_status(SystemStatus())
 
     assert calls == [1]
+
+
+def test_the_performance_header_shows_the_hottest_readable_temperature():
+    window, _calls = _status_window()
+
+    window._apply_status(
+        SystemStatus(
+            temperatures=[
+                TemperatureReading("GPU", 55.0),
+                TemperatureReading("CPU Package", 73.0),
+            ]
+        )
+    )
+
+    assert window._performance_header.value == "CPU Package 73 °C"
+
+
+def test_the_performance_header_says_dash_without_a_sensor_source():
+    window, _calls = _status_window()
+    window._apply_status(SystemStatus())
+    assert window._performance_header.value == "—"
+
+
+def test_hottest_temperature_text_handles_no_readings():
+    assert hottest_temperature_text(SystemStatus()) == "—"
+
+
+def test_battery_header_text_summarises_percent_ac_and_health():
+    """G-Helper prints the battery summary in the section header, not a table."""
+    battery = BatteryStatus(
+        percent=85, plugged_in=True, charging=False, health_percent=90.4
+    )
+    assert battery_header_text(battery) == "85% · on AC · health 90.4%"
+
+
+def test_battery_header_text_follows_the_reported_power_state():
+    assert (
+        battery_header_text(BatteryStatus(percent=50, plugged_in=True, charging=True))
+        == "50% · charging"
+    )
+    assert (
+        battery_header_text(BatteryStatus(percent=20, plugged_in=False, charging=False))
+        == "20% · on battery"
+    )
+
+
+def test_battery_header_text_says_dash_without_a_battery_source():
+    assert battery_header_text(None) == "—"
+    assert battery_header_text(BatteryStatus()) == "—"
+
+
+def test_a_status_refresh_sets_the_battery_header():
+    window, _calls = _status_window()
+
+    window._apply_status(
+        SystemStatus(
+            battery=BatteryStatus(
+                percent=85, plugged_in=True, charging=False, health_percent=90.4
+            )
+        )
+    )
+
+    assert window._battery_header.value == "85% · on AC · health 90.4%"
+
+
+def test_a_status_refresh_without_a_battery_shows_a_dash_in_the_header():
+    window, _calls = _status_window()
+    window._apply_status(SystemStatus())
+    assert window._battery_header.value == "—"
 
 
 def test_thermal_read_failure_disables_the_group_through_the_widget_api():
@@ -754,8 +1045,86 @@ def test_a_raising_status_handler_still_clears_the_in_flight_flag():
 
 
 # ---------------------------------------------------------------------------
-# Review findings 3.3/3.6: wording must not overclaim what a write proved
+# Error surface and honest wording
 # ---------------------------------------------------------------------------
+def test_set_message_writes_the_visible_line_and_its_severity_colour():
+    window = SimpleNamespace(
+        _message_var=_StringVar(""),
+        _message_label=FakeWidget(),
+        palette=SimpleNamespace(dark=True, fore_dim="#a8a8a8"),
+    )
+    window._set_message = HelperWindow._set_message.__get__(window)
+
+    window._set_message("the firmware refused the write", severity="error")
+    assert window._message_var.get() == "the firmware refused the write"
+    assert window._message_label.options["foreground"] == "#ff6b6b"
+
+    window._set_message("stored and read back", severity="ok")
+    assert window._message_label.options["foreground"] == "#6fdc6f"
+
+
+def test_a_failed_charge_write_reports_the_error_and_restores_the_state():
+    """The error must survive the restore, not be replaced by a description."""
+    window, calls = _charge_window()
+    window._show_charge_config(window._confirmed_charge)
+
+    window._select_charge_mode("Express")
+    _work, done = calls["async"][-1]
+    done(None, ValidationError("the firmware refused the charge write"))
+
+    assert len(calls["errors"]) == 1
+    assert _selected(window._charge_buttons) == {ChargeMode.STANDARD}
+
+
+def test_check_updates_uses_the_widget_api_and_reports_a_failure(monkeypatch):
+    from xpshelper import updates
+
+    monkeypatch.setattr(updates, "check", lambda: None)
+    messages: list[tuple[str, str]] = []
+    window = SimpleNamespace(
+        _update_button=FakeButton("Check for updates"),
+        _set_message=lambda text, severity="info": messages.append((severity, text)),
+    )
+    captured: dict = {}
+    window._run_read = lambda work, done: captured.update(work=work, done=done)
+    window._on_check_updates = HelperWindow._on_check_updates.__get__(window)
+
+    window._on_check_updates()
+
+    assert window._update_button.enabled is False
+    assert messages[-1] == ("info", "Checking for updates...")
+
+    captured["done"](None, RuntimeError("offline"))
+    assert window._update_button.enabled is True
+    assert "Could not check for updates" in messages[-1][1]
+
+
+def test_reset_to_default_clears_saved_settings_and_refreshes():
+    updates: dict = {}
+    syncs: list[int] = []
+    refreshes: list[int] = []
+    messages: list[tuple[str, str]] = []
+    window = SimpleNamespace(
+        service=SimpleNamespace(update_settings=lambda **changes: updates.update(changes)),
+        _confirmed_charge=ChargeConfig(ChargeMode.STANDARD),
+        _sync_from_service=lambda: syncs.append(1),
+        _refresh_async=lambda: refreshes.append(1),
+        _set_message=lambda text, severity="info": messages.append((severity, text)),
+        _report_error=lambda error: None,
+    )
+    window._on_reset_default = HelperWindow._on_reset_default.__get__(window)
+
+    window._on_reset_default()
+
+    assert updates["profile"] is None
+    assert updates["charge_mode"] is None
+    assert updates["charge_start"] is None
+    assert updates["charge_stop"] is None
+    assert window._confirmed_charge is None
+    assert syncs and refreshes
+    assert messages[-1] == ("ok", "Saved settings reset to defaults.")
+
+
 def test_thermal_detail_uses_thermal_py_wording_and_claims_no_wattage():
     from xpshelper import thermal
 
@@ -769,6 +1138,20 @@ def test_thermal_detail_uses_thermal_py_wording_and_claims_no_wattage():
     assert thermal.THERMAL_MODE_DETAILS["Quiet"]["effect"] in text
     assert "unconfirmed" in text
     assert not re.search(r"\b\d+(?:\.\d+)?\s*(?:w|watt|watts)\b", text, re.IGNORECASE)
+
+
+def test_the_charge_hint_uses_the_modes_own_description():
+    window = SimpleNamespace(
+        _charge_var=_StringVar(ChargeMode.EXPRESS.value),
+        _last_charge_hint=None,
+        _thermal_hint=FakeWidget(text=""),
+    )
+    window._set_thermal_hint = HelperWindow._set_thermal_hint.__get__(window)
+    window._update_hints = HelperWindow._update_hints.__get__(window)
+
+    window._update_hints()
+
+    assert window._thermal_hint.text == ChargeMode.EXPRESS.description
 
 
 def test_profile_message_reports_a_read_back_not_an_effect():
@@ -792,3 +1175,248 @@ def test_profile_message_reports_a_read_back_not_an_effect():
     message = calls["messages"][-1]
     assert "read back" in message
     assert "Applied" not in message
+
+
+# ---------------------------------------------------------------------------
+# Restored controls: the startup toggles the layout port deleted
+# ---------------------------------------------------------------------------
+def _toggle_window(value: bool) -> tuple[SimpleNamespace, list[dict], list[Exception]]:
+    updates: list[dict] = []
+    errors: list[Exception] = []
+    window = SimpleNamespace(
+        _startup_var=_BoolVar(value),
+        _reapply_var=_BoolVar(value),
+        service=SimpleNamespace(update_settings=lambda **changes: updates.append(changes)),
+        _report_error=lambda error: errors.append(error),
+    )
+    return window, updates, errors
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_start_with_windows_toggle_persists_the_checkbox_state(value):
+    window, updates, _errors = _toggle_window(value)
+    window._on_toggle_startup = HelperWindow._on_toggle_startup.__get__(window)
+
+    window._on_toggle_startup()
+
+    assert updates == [{"apply_profile_on_startup": value}]
+    assert _errors == []
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_reapply_on_power_change_toggle_persists_the_checkbox_state(value):
+    window, updates, _errors = _toggle_window(value)
+    window._on_toggle_reapply = HelperWindow._on_toggle_reapply.__get__(window)
+
+    window._on_toggle_reapply()
+
+    assert updates == [{"reapply_on_power_change": value}]
+
+
+def test_a_failed_startup_toggle_write_is_reported_not_swallowed():
+    errors: list[Exception] = []
+
+    def refuse(**_changes):
+        raise ValidationError("settings file is read-only")
+
+    window = SimpleNamespace(
+        _startup_var=_BoolVar(True),
+        service=SimpleNamespace(update_settings=refuse),
+        _report_error=lambda error: errors.append(error),
+    )
+    window._on_toggle_startup = HelperWindow._on_toggle_startup.__get__(window)
+
+    window._on_toggle_startup()
+
+    assert len(errors) == 1
+
+
+# ---------------------------------------------------------------------------
+# Restored controls: Apply saved
+# ---------------------------------------------------------------------------
+def _apply_saved_window() -> tuple[SimpleNamespace, dict, dict]:
+    calls = {"apply": 0, "refreshes": 0, "errors": [], "messages": []}
+
+    def apply_saved():
+        calls["apply"] += 1
+        return ["Applied thermal profile: Quiet", "Applied charge setting: Adaptive"]
+
+    window = SimpleNamespace(
+        service=SimpleNamespace(apply_saved=apply_saved),
+        _set_message=lambda text, severity="info": calls["messages"].append(
+            (severity, text)
+        ),
+        _report_error=lambda error: calls["errors"].append(error),
+        _refresh_async=lambda: calls.__setitem__("refreshes", calls["refreshes"] + 1),
+    )
+    captured: dict = {}
+    window._run_async = lambda work, done: captured.update(work=work, done=done)
+    window._on_apply_saved = HelperWindow._on_apply_saved.__get__(window)
+    return window, calls, captured
+
+
+def test_apply_saved_calls_the_service_reports_every_message_and_refreshes():
+    window, calls, captured = _apply_saved_window()
+
+    window._on_apply_saved()
+    result = captured["work"]()
+    captured["done"](result, None)
+
+    assert calls["apply"] == 1
+    assert calls["messages"][-1] == (
+        "ok",
+        "Applied thermal profile: Quiet  Applied charge setting: Adaptive",
+    )
+    assert calls["refreshes"] == 1
+
+
+def test_apply_saved_with_nothing_saved_says_so_instead_of_going_silent():
+    window, calls, captured = _apply_saved_window()
+    window.service = SimpleNamespace(apply_saved=lambda: [])
+
+    window._on_apply_saved()
+    captured["done"](captured["work"](), None)
+
+    assert calls["messages"][-1] == ("ok", "Nothing saved to apply.")
+
+
+def test_a_failed_apply_saved_reports_the_error_and_does_not_refresh():
+    window, calls, captured = _apply_saved_window()
+    window.service = SimpleNamespace(
+        apply_saved=lambda: (_ for _ in ()).throw(ValidationError("refused"))
+    )
+
+    window._on_apply_saved()
+    captured["done"](None, ValidationError("refused"))
+
+    assert len(calls["errors"]) == 1
+    assert calls["refreshes"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Restored controls: BIOS password
+# ---------------------------------------------------------------------------
+def _password_window(monkeypatch, prompt_result, *, has_attribute: bool = True):
+    from xpshelper.gui import app as gui_app
+
+    monkeypatch.setattr(
+        gui_app, "ask_bios_password", lambda root=None: prompt_result
+    )
+    calls = {"probes": [], "messages": [], "errors": []}
+    control = (
+        SimpleNamespace(bios_password=None)
+        if has_attribute
+        else SimpleNamespace()
+    )
+    window = SimpleNamespace(
+        service=SimpleNamespace(
+            control=control,
+            capabilities=lambda refresh=False: calls["probes"].append(refresh),
+        ),
+        _set_message=lambda text, severity="info": calls["messages"].append(
+            (severity, text)
+        ),
+        _report_error=lambda error: calls["errors"].append(error),
+        root=object(),
+    )
+    window._on_password_set = HelperWindow._on_password_set.__get__(window)
+    return window, control, calls
+
+
+@pytest.mark.parametrize(
+    "prompt_result, expected",
+    [("hunter2", "hunter2"), ("", None)],
+)
+def test_bios_password_is_stored_on_the_backend_and_capabilities_reprobed(
+    monkeypatch, prompt_result, expected
+):
+    window, control, calls = _password_window(monkeypatch, prompt_result)
+
+    window._on_password_set()
+
+    assert control.bios_password == expected
+    # Without a re-probe the attributes the password unlocks stay reported as
+    # password-protected, so every write keeps failing.
+    assert calls["probes"] == [True]
+    message = (
+        "BIOS password set for this session."
+        if expected
+        else "BIOS password cleared."
+    )
+    assert calls["messages"][-1] == ("ok", message)
+
+
+def test_cancelling_the_bios_password_prompt_changes_nothing(monkeypatch):
+    window, control, calls = _password_window(monkeypatch, None)
+
+    window._on_password_set()
+
+    assert control.bios_password is None
+    assert calls["probes"] == []
+    assert calls["messages"] == []
+
+
+def test_a_backend_without_bios_password_says_so(monkeypatch):
+    window, _control, calls = _password_window(
+        monkeypatch, "hunter2", has_attribute=False
+    )
+
+    window._on_password_set()
+
+    assert calls["probes"] == []
+    assert calls["messages"] == [
+        ("warn", "This backend does not use a BIOS password.")
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Restored controls: Doctor report and WMI diagnosis
+# ---------------------------------------------------------------------------
+def test_doctor_report_runs_off_thread_and_opens_the_scrolling_popup(monkeypatch):
+    from xpshelper import doctor
+
+    monkeypatch.setattr(
+        doctor,
+        "run_doctor",
+        lambda service: SimpleNamespace(render=lambda: "DOCTOR REPORT"),
+    )
+    shown: dict = {}
+    window = SimpleNamespace(
+        service=object(),
+        _show_text_window=lambda title, text: shown.update(title=title, text=text),
+        _report_error=lambda error: None,
+    )
+    captured: dict = {}
+    window._run_async = lambda work, done: captured.update(work=work, done=done)
+    window._show_doctor = HelperWindow._show_doctor.__get__(window)
+
+    window._show_doctor()
+    captured["done"](captured["work"](), None)
+
+    assert shown == {"title": "Doctor report", "text": "DOCTOR REPORT"}
+
+
+def test_wmi_diagnosis_opens_the_same_scrolling_popup(monkeypatch):
+    from xpshelper.backends import wmi_diagnose
+
+    monkeypatch.setattr(wmi_diagnose, "run_diagnosis", lambda: {"interfaces": []})
+    monkeypatch.setattr(wmi_diagnose, "render", lambda _result: "WMI OUTPUT")
+    shown: dict = {}
+    messages: list[tuple[str, str]] = []
+    window = SimpleNamespace(
+        _show_text_window=lambda title, text: shown.update(title=title, text=text),
+        _report_error=lambda error: None,
+        _set_message=lambda text, severity="info": messages.append((severity, text)),
+    )
+    captured: dict = {}
+    window._run_async = lambda work, done: captured.update(work=work, done=done)
+    window._show_diagnosis = HelperWindow._show_diagnosis.__get__(window)
+
+    window._show_diagnosis()
+    assert messages[-1] == ("info", "Querying WMI interfaces...")
+
+    captured["done"](captured["work"](), None)
+
+    assert shown == {"title": "WMI diagnosis", "text": "WMI OUTPUT"}
+    assert messages[-1] == ("ok", "WMI diagnosis complete.")
+

@@ -36,12 +36,13 @@ user-mode consumption, discovered by enumerating WMI classes that expose a
 `Temperature` property and testing which ones return data. It requires elevation,
 and its zones carry no participant names.
 
-**On the target XPS 13 7390 2-in-1 this class currently reports no zones**, so
-temperature remains unreadable in practice there. The discovery is recorded because
-the provider is the right source on machines where it does populate zones; it is not
-a claim that readings are available on this unit. Fan RPM, skin temperature and
-package power are likewise unreadable here, which is why the thermal-mode comparison
-in the README could only measure CPU throughput.
+**On the target XPS 13 7390 2-in-1 this class does report zones** (eight with
+readings at the time of writing), but it is not always populated: during one
+month-long boot session it returned no instances at all, and a reboot restored them.
+An unelevated read is refused with "Access denied", which is why the reader must
+query it elevated and must not treat a refusal as "no sensors". Fan RPM, skin
+temperature and package power remain unreadable here, which is why the thermal-mode
+comparison in the README could only measure CPU throughput.
 
 
 XPS Helper is an independent Python re-implementation. It is **not** a fork, and
@@ -62,8 +63,10 @@ repeating the work.
 ## Projects whose findings are used
 
 ### [seerge/g-helper](https://github.com/seerge/g-helper) — GPL-3.0
-Used for the **visual design**, ported in [`gui/theme.py`](src/xpshelper/gui/theme.py)
-and [`gui/widgets.py`](src/xpshelper/gui/widgets.py):
+Used for the **visual design and the window layout**, ported in
+[`gui/theme.py`](src/xpshelper/gui/theme.py),
+[`gui/widgets.py`](src/xpshelper/gui/widgets.py) and
+[`gui/app.py`](src/xpshelper/gui/app.py):
 
 - The colour table from `RForm.InitColors`: the dark surface, the primary and
   secondary button fills, borders and text, and the light-mode equivalents.
@@ -74,6 +77,15 @@ and [`gui/widgets.py`](src/xpshelper/gui/widgets.py):
   contrasting strip — and the `dark` / `light` / `windows` theme setting names.
 - The `RButton` behaviours worth copying: a `Secondary` variant for inset rows and
   a `Borderless` variant for header rows.
+- **The window layout itself**, taken from `SettingsForm` in
+  `app/Settings.Designer.cs`: the 849 px client width, the 827 px panels with 11 px
+  side margins and 20 px internal padding, the 787 × 40 section headers with a
+  32 px icon and a right-aligned value, the 787 × 128 button tables (equal columns,
+  188 × 120 mode buttons with the caption under the icon), the battery limit row
+  (707 × 40 slider plus a small 100 % button), the 3-column footer table, and the
+  version row. The measurements, not just the colours, are G-Helper's; the mapping
+  onto Dell's four thermal modes and five charge modes is ours and is recorded in
+  [`docs/ghelper-layout-spec.md`](docs/ghelper-layout-spec.md).
 
 Its originals are C#/WinForms and this project is Python/tkinter, so no code
 carries over; what is shared is the token set and the control behaviour.

@@ -162,6 +162,46 @@ WINDOW_PAD = 14
 #: Vertical gap between groups.
 GROUP_GAP = 10
 
+# ---------------------------------------------------------------------------
+# RButton geometry and state shading (from ``RButton.cs`` / the layout spec)
+# ---------------------------------------------------------------------------
+
+#: ``RButton``'s corner radius, in pixels.
+BUTTON_RADIUS = 5
+#: Background shift when the pointer is over a button (4 % toward light/dark).
+HOVER_SHIFT = 0.04
+#: Background shift while a button is pressed (8 % toward light/dark).
+PRESS_SHIFT = 0.08
+#: ``ActiveTopLighten``: the active border's top edge is 15 % lighter.
+ACTIVE_BORDER_LIGHTEN = 0.15
+#: ``ActiveBgTopAlpha``: accent tint strength at the top of an active button,
+#: 0-255, fading to nothing by :data:`ACTIVE_TINT_SPAN` of the height.
+ACTIVE_TINT_ALPHA = 32
+#: Fraction of an active button's height over which the accent tint fades out.
+ACTIVE_TINT_SPAN = 0.20
+
+# ---------------------------------------------------------------------------
+# Slider geometry (from ``Slider.cs`` / the layout spec)
+# ---------------------------------------------------------------------------
+
+#: Height of the slider's rounded track (the widget itself is 40 px high).
+SLIDER_TRACK_HEIGHT = 6
+#: Radius of the slider knob. G-Helper draws it without a border.
+SLIDER_KNOB_RADIUS = 7
+#: Inset of the track from each end, so the knob is never clipped.
+SLIDER_TRACK_PAD = 10
+
+# ---------------------------------------------------------------------------
+# Fonts (WinForms point sizes rendered in tk pixels)
+# ---------------------------------------------------------------------------
+
+#: The WinForms default face G-Helper uses throughout.
+FONT_FAMILY = "Segoe UI"
+#: Body / button font: Segoe UI 9 pt is 12 px at 96 DPI.
+FONT_PX = 12
+#: Small font for version/footer buttons: Segoe UI 7.125 pt is ~9.5 px.
+FONT_SMALL_PX = 10
+
 
 # ---------------------------------------------------------------------------
 # Theme resolution
