@@ -122,24 +122,25 @@ class ThermalProfile(_TokenEnum):
 
     @property
     def description(self) -> str:
-        return {
-            "Optimized": "Balances performance, fan noise and temperature. Dell's default.",
-            "Quiet": "Fans run slower and CPU power is capped (~11 W on XPS 13), so the "
-            "machine is near-silent but slower and can run warmer.",
-            "Cool": "Fans run faster to keep the chassis cooler, also with a CPU power cap.",
-            "UltraPerformance": "Removes the CPU power cap for sustained performance. "
-            "Fans will be louder and the machine warmer.",
-        }[self.value]
+        """What Dell says the profile is for -- not a measured claim about this unit.
 
-    @property
-    def caps_cpu_power(self) -> bool:
-        """True for the profiles that limit sustained CPU power on this chassis.
-
-        Documented behaviour for XPS 13 (9370/7390): Quiet and Cool hold PL1
-        around 11 W with ~18 W boost, so "Quiet" is a real performance decision,
-        not merely a fan curve.
+        No profile is described as limiting or improving performance: that claim
+        was measured on the target hardware and did not hold (see
+        :data:`xpshelper.thermal.THERMAL_MODE_CAVEAT`). Dell's own UI is attributed
+        rather than asserted, and the two modes it says may reduce performance say
+        so.
         """
-        return self in (ThermalProfile.QUIET, ThermalProfile.COOL)
+        return {
+            "Optimized": "Dell's default profile.",
+            "Quiet": "Dell's quiet profile. Dell's UI says Quiet and Cool may mean "
+            "reduced performance; no throughput difference from the other modes "
+            "was measurable on the test unit.",
+            "Cool": "Dell's cooling profile. Dell's UI says Quiet and Cool may mean "
+            "reduced performance; no throughput difference from the other modes "
+            "was measurable on the test unit.",
+            "UltraPerformance": "Dell's performance-favouring profile. No throughput "
+            "difference from the other modes was measurable on the test unit.",
+        }[self.value]
 
 
 class ChargeMode(_TokenEnum):

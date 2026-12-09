@@ -806,3 +806,137 @@ def test_runner_is_called_with_hidden_window_args_on_windows(monkeypatch):
 
     if hasattr(subprocess, "STARTUPINFO"):
         assert "startupinfo" in captured["kwargs"]
+
+
+# ---------------------------------------------------------------------------
+# Advanced charge: an enable token is not an implemented schedule
+# ---------------------------------------------------------------------------
+def test_probe_never_claims_advanced_schedule_when_enable_token_present():
+    """The exact false claim: AdvBatteryChargeCfg present => "schedule: yes".
+
+    The attribute only chooses enabled/disabled; the per-day schedule lives in
+    Dell's class-8 configuration and has no read or write path in this app. An
+    elevated probe can see the token, an unelevated one cannot, so deriving the
+    capability from it made the report flip with elevation.
+    """
+    runner = ScriptedRunner(
+        read_json={
+            "interface_found": True,
+            "attributes": [
+                attribute("PrimaryBattChargeCfg", "PrimAcUse", ["primacuse"]),
+                attribute("AdvBatteryChargeCfg", "Disabled", ["Disabled", "Enabled"]),
+            ],
+        }
+    )
+    caps = FakeWmiBios(runner=runner).probe()
+
+    assert caps.supports_advanced_schedule is False
+    notes = " ".join(caps.notes)
+    assert "AdvBatteryChargeCfg" in notes
+    assert "'Disabled'" in notes  # the token's real value, reported as such
+    assert "not implemented" in notes
+    assert "never reported as available" in notes
+
+
+def test_probe_explains_advanced_schedule_when_token_absent():
+    runner = ScriptedRunner(
+        read_json={
+            "interface_found": True,
+            "attributes": [attribute("PrimaryBattChargeCfg", "PrimAcUse", ["primacuse"])],
+        }
+    )
+    caps = FakeWmiBios(runner=runner).probe()
+
+    assert caps.supports_advanced_schedule is False
+    notes = " ".join(caps.notes)
+    assert "does not list AdvBatteryChargeCfg" in notes
+    assert "not implemented" in notes
+
+
+def test_probe_never_claims_advanced_schedule_when_interface_unreadable():
+    """Unelevated the attribute cannot be read; the schedule claim must not move."""
+    runner = ScriptedRunner(
+        read_json={"interface_found": False, "errors": ["Access denied"]}
+    )
+    caps = FakeWmiBios(runner=runner).probe()
+
+    assert caps.supports_advanced_schedule is False
+    assert any("not implemented" in note for note in caps.notes)
+
+
+def _stub_capability_service(caps):
+    class _Service:
+        def capabilities(self, refresh: bool = False):
+            return caps
+
+    return _Service()
+
+
+def _run_capabilities(monkeypatch, caps, *, json_output: bool):
+    """Run the real capabilities command against a stub probe, no hardware."""
+    import argparse
+
+    from xpshelper import cli, thermal
+
+    monkeypatch.setattr(thermal, "probe", lambda: None)
+    args = argparse.Namespace(json=json_output)
+    return cli, args, _stub_capability_service(caps)
+
+
+def test_capabilities_text_can_never_say_advanced_schedule_yes(monkeypatch, capsys):
+    from xpshelper.model import Capabilities
+
+    caps = Capabilities(control_backend="wmi-bios", supports_advanced_schedule=True)
+    cli, args, service = _run_capabilities(monkeypatch, caps, json_output=False)
+    assert cli._cmd_capabilities(args, service) == cli.EXIT_OK
+
+    out = capsys.readouterr().out
+    schedule_lines = [
+        line for line in out.splitlines() if line.startswith("advanced schedule")
+    ]
+    assert len(schedule_lines) == 1
+    assert "not implemented" in schedule_lines[0]
+    assert "yes" not in schedule_lines[0].lower()
+    # The enable token is reported on its own line, not as the schedule.
+    assert any(
+        line.startswith("advanced charge") and "enable token only" in line
+        for line in out.splitlines()
+    )
+
+
+def test_capabilities_json_keeps_the_schedule_false_and_separates_the_token(
+    monkeypatch, capsys
+):
+    from xpshelper.model import Capabilities
+
+    caps = Capabilities(control_backend="wmi-bios", supports_advanced_schedule=True)
+    cli, args, service = _run_capabilities(monkeypatch, caps, json_output=True)
+    assert cli._cmd_capabilities(args, service) == cli.EXIT_OK
+
+    payload = json.loads(capsys.readouterr().out)
+    # The published key keeps its boolean shape but may not claim the feature.
+    assert payload["supports_advanced_schedule"] is False
+    advanced = payload["advanced_schedule"]
+    assert advanced["implemented"] is False
+    assert advanced["enable_token_attribute"] == "AdvBatteryChargeCfg"
+    assert advanced["enable_token_is_a_schedule"] is False
+    # The legacy probe result stays visible for diagnostics only.
+    assert advanced["probe_claimed_supported"] is True
+
+
+def test_status_json_never_claims_the_advanced_schedule():
+    """status --json embeds capabilities, so it needs the same correction."""
+    from xpshelper import cli
+    from xpshelper.model import Capabilities
+
+    caps = Capabilities(control_backend="wmi-bios", supports_advanced_schedule=True)
+
+    class _Status:
+        capabilities = caps
+
+        def to_dict(self):
+            return {"capabilities": caps.to_dict()}
+
+    payload = cli._status_json_payload(_Status())
+    assert payload["capabilities"]["supports_advanced_schedule"] is False
+    assert payload["capabilities"]["advanced_schedule"]["implemented"] is False

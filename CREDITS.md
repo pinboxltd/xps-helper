@@ -2,8 +2,8 @@
 
 ## Third-party sensor providers
 
-Package power and the PL1/PL2 power limits are read through interfaces published
-by other projects, not reverse-engineered here:
+When a provider exposes them, package power and the PL1/PL2 power limits are read
+through interfaces published by other projects, not reverse-engineered here:
 
 - **LibreHardwareMonitor** and **OpenHardwareMonitor** -- their WMI ``Sensor``
   class, the same shape both projects have used for years.
@@ -35,6 +35,13 @@ The live source is `root\wmi :: EsifDeviceInformation`, published by the
 user-mode consumption, discovered by enumerating WMI classes that expose a
 `Temperature` property and testing which ones return data. It requires elevation,
 and its zones carry no participant names.
+
+**On the target XPS 13 7390 2-in-1 this class currently reports no zones**, so
+temperature remains unreadable in practice there. The discovery is recorded because
+the provider is the right source on machines where it does populate zones; it is not
+a claim that readings are available on this unit. Fan RPM, skin temperature and
+package power are likewise unreadable here, which is why the thermal-mode comparison
+in the README could only measure CPU throughput.
 
 
 XPS Helper is an independent Python re-implementation. It is **not** a fork, and
@@ -113,8 +120,10 @@ it was ruled out early rather than implemented and found not to work.
   modes and battery charge modes).
 - **[ArchWiki: Dell XPS 13 (7390)](https://wiki.archlinux.org/title/Dell_XPS_13_(7390))**
   and the [9370 page](https://wiki.archlinux.org/title/Dell_XPS_13_(9370))** —
-  the `platform_profile` thermal modes, the ~11 W CPU power cap under Quiet/Cool,
-  and `cctk --PrimaryBattChargeCfg` usage on Linux.
+  the `platform_profile` thermal modes and `cctk --PrimaryBattChargeCfg` usage on
+  Linux. (An older power-cap figure quoted from that page for a different model did
+  not survive measurement on this hardware and is no longer used anywhere in this
+  project.)
 - **[Debian bug #1087138](https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1087138)**
   / [dell/libsmbios#147](https://github.com/dell/libsmbios/issues/147) — why
   `smbios-thermal-ctl` stopped working on kernel 6.11 and why

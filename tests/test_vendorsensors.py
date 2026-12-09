@@ -192,6 +192,39 @@ def test_hwinfo_off_windows_returns_nothing(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# HWiNFO temperature fallback (used by the temperature cascade)
+# ---------------------------------------------------------------------------
+def test_hwinfo_temperature_sensors_keep_only_plausible_temperatures(monkeypatch):
+    """Power rows, nonsense values and out-of-range rows must never leak through."""
+    rows = [
+        vs.VendorSensor("CPU Package", 51.0, vs.KIND_TEMPERATURE, "hwinfo"),
+        vs.VendorSensor("CPU Package Power", 2.9, vs.KIND_POWER, "hwinfo"),
+        vs.VendorSensor("Broken", -273.0, vs.KIND_TEMPERATURE, "hwinfo"),
+        vs.VendorSensor("Too hot", 200.0, vs.KIND_TEMPERATURE, "hwinfo"),
+        vs.VendorSensor("CPU Core", 65.0, vs.KIND_TEMPERATURE, "hwinfo"),
+    ]
+    monkeypatch.setattr(vs, "hwinfo_sensors", lambda: rows)
+    temps = vs.hwinfo_temperature_sensors()
+    assert [s.name for s in temps] == ["CPU Package", "CPU Core"]
+    assert all(s.kind == vs.KIND_TEMPERATURE for s in temps)
+    assert all(s.provider == "hwinfo" for s in temps)
+
+
+def test_hwinfo_temperature_sensors_absent_returns_nothing(monkeypatch):
+    monkeypatch.setattr(vs, "hwinfo_sensors", lambda: [])
+    assert vs.hwinfo_temperature_sensors() == []
+
+
+def test_hwinfo_temperature_sensors_only_temperatures(monkeypatch):
+    rows = [
+        vs.VendorSensor("Fan", 2400.0, vs.KIND_FAN, "hwinfo"),
+        vs.VendorSensor("Vcore", 0.9, vs.KIND_VOLTAGE, "hwinfo"),
+    ]
+    monkeypatch.setattr(vs, "hwinfo_sensors", lambda: rows)
+    assert vs.hwinfo_temperature_sensors() == []
+
+
+# ---------------------------------------------------------------------------
 # Interpretation
 # ---------------------------------------------------------------------------
 def _sensor(name, value, kind):

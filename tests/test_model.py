@@ -110,11 +110,30 @@ def test_parse_charge_mode_list_handles_suffixed_custom():
     assert parsed == (ChargeMode.STANDARD, ChargeMode.CUSTOM)
 
 
-def test_power_capping_profiles():
-    assert ThermalProfile.QUIET.caps_cpu_power
-    assert ThermalProfile.COOL.caps_cpu_power
-    assert not ThermalProfile.OPTIMIZED.caps_cpu_power
-    assert not ThermalProfile.ULTRA_PERFORMANCE.caps_cpu_power
+def test_thermal_descriptions_do_not_claim_a_power_cap_or_wattage():
+    """Regression guard for a disproven claim.
+
+    Quiet/Cool were once described as capping CPU power at a figure taken from
+    another model's wiki page. That figure was never measured on this hardware, and
+    a paired benchmark found no throughput effect at all, so no profile description
+    may quote a wattage or claim a power cap again.
+    """
+    import re
+
+    wattage = re.compile(r"\b\d+(?:\.\d+)?\s*(?:w|watt|watts)\b", re.IGNORECASE)
+    for profile in ThermalProfile:
+        description = profile.description
+        assert not wattage.search(description), (
+            f"{profile.name} description quotes a wattage: {description!r}"
+        )
+        assert "power cap" not in description.lower(), (
+            f"{profile.name} description claims a power cap: {description!r}"
+        )
+
+
+def test_the_disproven_power_cap_api_is_gone():
+    """``caps_cpu_power`` implemented the disproven CPU power-cap claim."""
+    assert not hasattr(ThermalProfile, "caps_cpu_power")
 
 
 # ---------------------------------------------------------------------------

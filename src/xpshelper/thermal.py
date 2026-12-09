@@ -35,13 +35,17 @@ Capability is declared by SMBIOS, and this machine declares it::
 
     SmbiosTableMiscellaneousBiosFlags.AcpiWmiSupported = True
 
-What this module deliberately does *not* do
--------------------------------------------
-It never guesses the buffer contents. Writing an unknown byte pattern into a
-firmware thermal controller is exactly the kind of change that is hard to undo, so
-the write path is gated behind an explicit, verified buffer layout (see
-:func:`build_ustt_request`) and refuses to run until that layout has been confirmed
-on real hardware. Reading is always safe and is enabled.
+What this module does, and what it does not claim
+-------------------------------------------------
+It never guesses the buffer contents. The frame and response layouts were recovered
+from Dell's own IL and then verified against this machine's firmware: every valid
+mode writes, reads back, and survives a 60 s idle and a sleep/resume cycle.
+
+What that verification proves is that the firmware **stored** the mode index. It
+does not prove the firmware -- or the EC and fan controller -- *acted* on it. On
+this hardware no CPU-throughput effect was measurable; fan speed, skin temperature
+and package power are unreadable here, so an effect confined to the fan would be
+invisible to this tool. See :data:`THERMAL_MODE_CAVEAT`. Reading is always safe.
 """
 
 from __future__ import annotations
@@ -68,10 +72,6 @@ WMI_INSTANCE = r"ACPI\PNP0C14\0_0"
 #: Dell's DA command class identifiers (SmbLib.CallingInterfaceClassValueEnum).
 DA_CLASS_BIOS = 0
 DA_CLASS_THERMAL = 1
-
-#: Offset of the USTT mode payload inside the interface buffer is NOT yet
-#: confirmed, so no write is attempted. See module docstring.
-USTT_LAYOUT_CONFIRMED = False
 
 
 @dataclass
@@ -106,7 +106,7 @@ class ThermalNotSupported(ThermalError):
 
 
 class ThermalWriteNotVerified(ThermalError):
-    """Refusing to write: the response did not confirm the requested mode."""
+    """The write was refused, or the requested mode did not read back afterwards."""
 
 
 # ---------------------------------------------------------------------------
@@ -145,59 +145,69 @@ THERMAL_MODES: dict[str, int] = {
     "Ultra": 0x8,
 }
 
-#: What each mode actually does, with the power limits marked for what they are.
+#: What is actually known about each mode on this hardware.
 #:
-#: The firmware does **not** expose per-mode wattages. The USTT reply carries a
-#: mode index and nothing else -- no PL1, no PL2, no power figure anywhere in the
-#: 44-byte frame or the response. So these numbers cannot be read from the machine
-#: and are not measured by this tool.
+#: The firmware stores the selected mode and reads it back correctly; Dell's UI says
+#: the modes change both processor and cooling-fan behaviour. What was measured here
+#: is narrower than that: a paired ABBA benchmark of all 8 logical CPUs found no
+#: CPU-throughput effect from any mode (see :data:`THERMAL_MODE_CAVEAT`), and fan
+#: speed, skin temperature and package power cannot be read on this unit. So no mode
+#: is described as doing anything to performance. The honest summary for every mode
+#: is "stored and read back; effect unconfirmed on this hardware".
 #:
-#: They come from ArchWiki's XPS 13 (9370) page, which is the page the 7390 page
-#: defers to for thermal detail, and which states: "'Quiet' and 'Cool Bottom'
-#: profiles limit CPU power to 11W (18W boost) and thus reduces overall system
-#: performance. 'Balanced' and 'Performance' profiles remove this limit."
-#: Shipping 2018-era 9370/7390 hardware shares the same DPTF thermal-table scheme.
-#:
-#: Every value here is therefore *reported*, not measured, and the UI says so.
-#: Treat "no cap" as "the firmware's default limit", which is not unbounded.
+#: The firmware exposes no per-mode power figures. The USTT reply carries a mode
+#: index and nothing else -- no PL1, no PL2, no power value anywhere in the 44-byte
+#: frame or the response. Earlier versions of this module quoted figures from
+#: another model's wiki page; they were never measured here and have been removed.
 THERMAL_MODE_DETAILS: dict[str, dict[str, str]] = {
     "Quiet": {
-        "power": "no measurable throughput change in testing",
-        "fans": "documented as the quietest option",
-        "effect": "Firmware accepts this mode. Whether it changes anything on your "
-                  "machine is unconfirmed: a fixed-work benchmark showed no "
-                  "reproducible speed difference from any other mode.",
+        "power": "no measurable CPU-throughput effect on this unit",
+        "fans": "Dell's UI says the modes adjust processor and fan speed; fan RPM is "
+                "unreadable here, so a fan-only effect cannot be ruled out",
+        "effect": "Stored by the firmware and verified by read-back; the effect on "
+                  "this hardware is unconfirmed. Dell's UI says Quiet may mean "
+                  "reduced performance.",
     },
     "Cool": {
-        "power": "no measurable throughput change in testing",
-        "fans": "documented as a cooler chassis at the cost of noise",
-        "effect": "Firmware accepts this mode; no reproducible performance "
-                  "difference was measured on this hardware.",
+        "power": "no measurable CPU-throughput effect on this unit",
+        "fans": "Dell's UI says the modes adjust processor and fan speed; fan RPM is "
+                "unreadable here, so a fan-only effect cannot be ruled out",
+        "effect": "Stored by the firmware and verified by read-back; the effect on "
+                  "this hardware is unconfirmed. Dell's UI says Cool may mean "
+                  "reduced performance.",
     },
     "Balanced": {
-        "power": "no measurable throughput change in testing",
-        "fans": "firmware default curve",
-        "effect": "Dell's default. Matches every other mode in measured"
-                  " throughput.",
+        "power": "no measurable CPU-throughput effect on this unit",
+        "fans": "Dell's UI describes this as the default processor/fan balance; "
+                "fan RPM is unreadable here",
+        "effect": "Dell's default mode. Stored by the firmware and verified by "
+                  "read-back; no throughput difference from the other modes was "
+                  "measured on this hardware.",
     },
     "Ultra": {
-        "power": "no measurable throughput change in testing",
-        "fans": "documented as the loudest under load",
-        "effect": "Firmware accepts this mode and it reads back correctly, but it "
-                  "did not make this machine measurably faster.",
+        "power": "no measurable CPU-throughput effect on this unit",
+        "fans": "Dell's UI describes this as the performance-favouring mode, with "
+                "louder fans; fan RPM is unreadable here",
+        "effect": "Stored by the firmware and verified by read-back. It did not make "
+                  "this unit measurably faster in paired testing.",
     },
 }
 
-#: Safety net: the wiki notes profile changes do not always take effect.
+#: The honest summary, printed after the per-mode table. It states what was measured
+#: and, just as importantly, what could not be measured -- so it does not overclaim
+#: in either direction.
 THERMAL_MODE_CAVEAT = (
-    "Unconfirmed on this hardware. The firmware accepts the mode and reads it back "
-    "correctly, but a benchmark that times a fixed amount of CPU work in each mode "
-    "found no reproducible difference: four runs of Balanced, Ultra, Quiet and "
-    "Ultra all completed the same work within about 2-8%, and the ranking flipped "
-    "between runs. If these modes change anything here it is not CPU performance "
-    "and not observable through this tool -- most likely the fan curve, which "
-    "cannot be read on this model. Earlier versions quoted wattages and claimed "
-    "Quiet reduced sustained power; neither survived measurement."
+    "Mode index is stored by the firmware and verified by read-back. The effect on "
+    "this hardware is unconfirmed: a paired ABBA benchmark (all 8 logical CPUs, "
+    "9 pairs) found a mean Quiet-minus-Ultra throughput difference of +0.23 % "
+    "(SD 3.85 %, 95 % CI [-2.72 %, +3.19 %]), with 4 of 9 pairs favouring Quiet -- "
+    "no direction and no reproducible difference. That excludes any "
+    "tens-of-percent power-limit effect, which is what earlier versions of this text "
+    "claimed. It does not show the modes do nothing: fan speed, skin temperature and "
+    "package power are unreadable on this unit, so a fan-only effect would be "
+    "invisible here, and Dell's own UI says the modes adjust processor and "
+    "cooling-fan speed and that Cool/Quiet may mean reduced performance. Run-to-run "
+    "variance on this machine is 16-46 %, so single benchmark runs prove little."
 )
 
 #: Accepted spellings, so callers can say "ultra" or "Ultra Performance".
@@ -211,18 +221,19 @@ THERMAL_MODE_ALIASES: dict[str, int] = {
     "performance": 0x8,
 }
 
-#: Set once the layout was confirmed on real hardware. Unlike the earlier
-#: placeholder this is True because it *is* confirmed: a write of 4 read back as 4,
-#: and a write of 1 read back as 1, on an XPS 13 7390 2-in-1.
-USTT_LAYOUT_CONFIRMED = True
 
-
-def build_ustt_request(mode_index: int, *, aac: int | None = None) -> bytes:
+def build_ustt_request(mode_index: int) -> bytes:
     """Assemble the ``DA_CALL_STANDARD_INTERFACE`` frame for a USTT operation.
 
     ``mode_index`` is the mode bit value for a write, or 0 for a read. The frame is
     padded out to the full interface buffer because that is the length
     ``MakeBiosCall`` validates before sending.
+
+    There is deliberately no AAC argument. ``SetUsttInformation`` accepts an
+    optional ``Nullable<AAC>``, but every caller in Dell's own installation passes
+    null, and with null the wire bytes are identical to ours. A non-null AAC would
+    be packed into the upper bytes of ``cbArg2`` (``mode | (aac << 8)``); since no
+    caller needs one and it is not a missing step, no such argument is exposed.
     """
     if not 0 <= mode_index <= 0xFFFFFFFF:
         raise ThermalError(f"mode value out of range: {mode_index}")
@@ -239,6 +250,20 @@ def build_ustt_request(mode_index: int, *, aac: int | None = None) -> bytes:
     )
     assert len(frame) == DA_FRAME_SIZE, len(frame)
     return frame + bytes(INTERFACE_BUFFER_SIZE - DA_FRAME_SIZE)
+
+
+def _build_da_frame(arg1: int, arg2: int) -> bytearray:
+    """Build a DA frame with the operation and argument stated explicitly.
+
+    ``build_ustt_request`` infers ``cbArg1`` from whether the mode value is
+    non-zero. That cannot express a write of mode 0 -- a read and a write of 0
+    differ only in ``cbArg1`` -- so the transport always sets both fields from the
+    caller's intent instead of relying on the inference.
+    """
+    frame = bytearray(build_ustt_request(arg2 if arg1 else 0))
+    struct.pack_into("<I", frame, 4, arg1)   # cbArg1: 0 = read, 1 = write
+    struct.pack_into("<I", frame, 8, arg2)   # cbArg2: mode index (0 for a read)
+    return frame
 
 
 def parse_ustt_response(buffer: bytes) -> ThermalTables:
@@ -461,14 +486,19 @@ def read_thermal_mode() -> ThermalTables:
 
 
 def set_thermal_mode(mode: str | int) -> ThermalTables:
-    """Set the thermal mode, then read it back to confirm the firmware accepted it.
+    """Write the thermal mode, then read it back to confirm it was stored.
 
-    Verified on real hardware: writing 4 read back as 4, writing 1 read back as 1.
+    Verified on real hardware: writing 4 read back as 4, writing 1 read back as 1,
+    and every valid mode survived 60 s idle and sleep/resume.
 
     The write's own reply must **not** be interpreted with the read layout -- a write
     response does not carry the supported/current mode fields, so decoding it that way
-    reports a current mode of 0. Confirmation therefore comes from a fresh read, which
-    is also the only thing that actually proves the firmware took the value.
+    reports a current mode of 0. Confirmation therefore comes from a fresh read.
+
+    A matching read-back proves the firmware *stored the mode index*. It does not
+    prove the firmware, EC or fan controller *acted* on it, and it says nothing about
+    performance. Whether a stored mode changes anything measurable is a separate,
+    still-open question; see :data:`THERMAL_MODE_CAVEAT`.
     """
     target = resolve_mode(mode)
     write = _execute(DA_ARG_WRITE, target)
@@ -518,11 +548,7 @@ Write-Output ('{"ok":true,"bytes":"' + [Convert]::ToBase64String([byte[]]$bytes)
 
 def _execute(arg1: int, arg2: int) -> ThermalTables:
     """Send one DA command and decode the reply."""
-    frame = bytearray(build_ustt_request(arg2 if arg1 else 0))
-    # build_ustt_request derives cbArg1 from whether the mode is non-zero, which is
-    # wrong for a write of mode 0. Set both fields explicitly.
-    struct.pack_into("<I", frame, 4, arg1)
-    struct.pack_into("<I", frame, 8, arg2)
+    frame = _build_da_frame(arg1, arg2)
 
     script = _INVOKE_SCRIPT.replace("__INSTANCE__", WMI_INSTANCE)
 

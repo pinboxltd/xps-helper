@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 import time
 from pathlib import Path
@@ -34,11 +35,19 @@ from .elevate import (
 from .errors import (
     BiosPasswordInvalid,
     BiosPasswordRequired,
+    ValidationError,
     XpsHelperError,
 )
 from .logsetup import setup_logging
 from .model import ChargeMode, ThermalProfile
-from .service import ConfigStore, XpsHelper, make_service
+from .service import (
+    ConfigStore,
+    XpsHelper,
+    describe_charge_mismatch,
+    make_service,
+)
+
+log = logging.getLogger(__name__)
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -46,6 +55,81 @@ EXIT_USAGE = 2
 EXIT_BIOS_PASSWORD = 3
 
 BACKEND_CHOICES = ("auto", "native", "cctk", "mock", "null")
+
+#: The per-day advanced charge schedule has no read or write path anywhere in
+#: XPS Helper. ``AdvBatteryChargeCfg`` is only the feature's enable/disable
+#: token, so its presence must never be rendered as schedule support. The
+#: wording is unconditional on purpose: until an implementation exists, no
+#: probe result -- on any backend, elevated or not -- may make this say "yes".
+ADVANCED_SCHEDULE_NOT_IMPLEMENTED = "not implemented (no read or write path)"
+ADVANCED_CHARGE_ENABLE_TOKEN_NOTE = (
+    "enable token only (AdvBatteryChargeCfg); see notes"
+)
+
+
+def _advanced_schedule_capability(caps: Any) -> dict[str, Any]:
+    """The honest advanced-charge capability, independent of any probe flag.
+
+    Only an implemented read/write path may set ``implemented``; there is none,
+    so it is always false. ``probe_claimed_supported`` keeps any legacy probe
+    result visible for diagnostics without letting it turn the claim back on.
+    """
+    return {
+        "implemented": False,
+        "enable_token_attribute": C.ATTR_ADV_BATT,
+        "enable_token_is_a_schedule": False,
+        "probe_claimed_supported": bool(
+            getattr(caps, "supports_advanced_schedule", False)
+        ),
+        "note": (
+            "AdvBatteryChargeCfg only enables or disables advanced charge. The "
+            "per-day advanced charge schedule has no read or write path in XPS "
+            "Helper, so it is never reported as available."
+        ),
+    }
+
+
+def _writes_go_through_helper() -> bool:
+    """Whether an installed privileged helper can perform writes for us.
+
+    Used only for wording. An unelevated BIOS-attribute probe is refused, so its
+    empty result means "cannot read directly", not "this machine cannot be
+    changed" -- and confusing the two told users their charge settings were
+    unavailable when the helper would have applied them fine.
+    """
+    try:
+        from . import privileged as priv
+        from .elevate import is_elevated
+
+        if is_elevated() or priv.is_privileged_child():
+            return False
+        return bool(priv.is_installed())
+    except Exception:  # noqa: BLE001 - wording must never break a command
+        return False
+
+
+def _honest_capability_payload(caps: Any) -> dict[str, Any]:
+    """``Capabilities.to_dict()`` with the advanced-schedule claim corrected.
+
+    The published ``supports_advanced_schedule`` key keeps its boolean shape but
+    means "an implemented per-day schedule exists". None does, in any backend, so
+    it is forced false here rather than left to a probe that may have equated
+    the ``AdvBatteryChargeCfg`` enable token with a schedule. The additive
+    ``advanced_schedule`` object below keeps the token and the absent
+    implementation visibly distinct.
+    """
+    payload = caps.to_dict()
+    payload["supports_advanced_schedule"] = False
+    payload["advanced_schedule"] = _advanced_schedule_capability(caps)
+    return payload
+
+
+def _status_json_payload(status: Any) -> dict[str, Any]:
+    """Status document with the same corrected capability claims."""
+    payload = status.to_dict()
+    if status.capabilities is not None:
+        payload["capabilities"] = _honest_capability_payload(status.capabilities)
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -67,8 +151,6 @@ def _render_status(service: XpsHelper, status) -> str:
     caps = status.capabilities
     if status.profile is not None:
         profile_text = status.profile.label
-        if status.profile.caps_cpu_power:
-            profile_text += "  (CPU power capped)"
     else:
         profile_text = "(unavailable)" if not (caps and caps.thermal_profiles) else "(unknown)"
     lines.append(f"Thermal profile : {profile_text}")
@@ -85,11 +167,29 @@ def _render_status(service: XpsHelper, status) -> str:
             if battery.charging:
                 bits[-1] = "charging" if battery.plugged_in else bits[-1]
         if battery.health_percent is not None:
-            bits.append(f"health {battery.health_percent}%")
+            # Health is a ratio, not an absolute: label it design-relative so
+            # "90.4 %" is never read as a predictive remaining-life figure.
+            bits.append(f"health {battery.health_percent}% of design")
         if battery.minutes_remaining and not battery.plugged_in:
             hours, minutes = divmod(battery.minutes_remaining, 60)
             bits.append(f"{hours}h{minutes:02d}m left" if hours else f"{minutes}m left")
         lines.append(f"Battery         : {', '.join(bits) or 'detected'}")
+        if battery.health_percent is None and caps is not None:
+            # A null health figure is not self-explanatory. Report the reason
+            # (and the sources tried) here instead of leaving the user to
+            # discover it only in 'capabilities'.
+            reason = next(
+                (
+                    note
+                    for note in caps.notes
+                    if note.startswith("Battery health is unavailable")
+                ),
+                None,
+            )
+            if reason:
+                prefix = "Battery health is unavailable: "
+                detail = reason[len(prefix):] if reason.startswith(prefix) else reason
+                lines.append(f"Battery health  : unavailable -- {detail}")
     else:
         lines.append("Battery         : (unavailable)")
 
@@ -194,7 +294,7 @@ def _cmd_status(args: argparse.Namespace, service: XpsHelper) -> int:
             while True:
                 status = service.status()
                 if args.json:
-                    _print_json(status.to_dict())
+                    _print_json(_status_json_payload(status))
                 else:
                     sys.stdout.write("\033[2J\033[H")  # clear screen
                     print(_render_status(service, status))
@@ -204,7 +304,7 @@ def _cmd_status(args: argparse.Namespace, service: XpsHelper) -> int:
             return EXIT_OK
     status = service.status()
     if args.json:
-        _print_json(status.to_dict())
+        _print_json(_status_json_payload(status))
     else:
         print(_render_status(service, status))
     return EXIT_OK
@@ -233,10 +333,10 @@ def _cmd_profile(args: argparse.Namespace, service: XpsHelper) -> int:
     applied = service.set_profile(args.name, verify=not args.no_verify)
     if args.json:
         _print_json({"applied": applied.value, "label": applied.label})
+    elif args.no_verify:
+        print(f"Thermal profile written to {applied.label} (not read back: --no-verify).")
     else:
-        print(f"Thermal profile set to {applied.label}.")
-        if applied.caps_cpu_power:
-            print("Note: this profile caps sustained CPU power (~11 W on XPS 13).")
+        print(f"Thermal profile set to {applied.label} and read back from the firmware.")
     return EXIT_OK
 
 
@@ -275,9 +375,9 @@ def _cmd_sensors(args: argparse.Namespace, service: XpsHelper) -> int:
         from .backends.wmi import WmiTelemetryBackend
 
         backend = WmiTelemetryBackend()
-        backend.refresh()
-        # refresh() may have used the helper already; read the cache directly so
-        # --esif-only cannot recurse.
+        # One refresh, then read what it cached. Calling refresh() and then
+        # _snapshot() paid for two full PowerShell telemetry queries per
+        # invocation, because refresh() does not populate the cache.
         raw = backend._snapshot()  # noqa: SLF001 - same package
         print(json.dumps({"esif_zones": list(raw.esif_zones)}))
         return EXIT_OK
@@ -300,10 +400,23 @@ def _cmd_sensors(args: argparse.Namespace, service: XpsHelper) -> int:
         return EXIT_OK
 
     if not readings:
-        print("No temperature sensors reported a value.")
+        # Two different situations produce an empty list, and conflating them sent
+        # users to "run as administrator" when that could not help. Elevation is
+        # one possible cause: the DPTF class refuses an unelevated read with
+        # "Access denied", which an error-swallowing query turns into an empty set.
+        # No single cause can be asserted here, so name every provider that was
+        # tried and leave the diagnosis to `doctor`.
+        print("No temperature source is available on this machine.")
         print(
-            "Reading them needs administrator rights: EsifDeviceInformation returns "
-            "nothing unelevated."
+            "This is not necessarily an elevation problem. Providers tried: Intel "
+            "DPTF (root\\wmi :: EsifDeviceInformation), ACPI thermal zone, Dell "
+            "Command | Monitor, LibreHardwareMonitor, OpenHardwareMonitor, and the "
+            "HWiNFO registry report. None returned a value. Run 'xps-helper "
+            "doctor' for details."
+        )
+        print(
+            "Temperature display stays blank until a source appears; the thermal "
+            "and charge controls do not depend on it."
         )
         return EXIT_OK
 
@@ -382,13 +495,19 @@ def _cmd_update(args: argparse.Namespace, service: XpsHelper) -> int:
 
 
 def _cmd_internal_charge(args: argparse.Namespace, service: XpsHelper) -> int:
-    """Hidden: apply a charge setting directly. For the privileged helper child.
+    """Hidden: apply a charge setting, verify it, and report. For the helper child.
 
     Deliberately skips the capability probe. The parent has already decided what
     to write, and probing enumerates every BIOS attribute -- several seconds of
     PowerShell that the user was paying for on every click. If the attribute
     turns out to be missing, the write itself fails with the firmware's own error
     and that reaches the user.
+
+    It does the read-back the parent cannot do. An unelevated parent is refused by
+    the firmware, so this child is the only place a helper charge write can be
+    verified end to end: it writes, reads the configuration back, prints what the
+    firmware actually reports, and exits non-zero unless that matches the request.
+    The parent reports success and saves settings only on exit 0.
     """
     from .model import ChargeConfig, ChargeMode
 
@@ -400,13 +519,68 @@ def _cmd_internal_charge(args: argparse.Namespace, service: XpsHelper) -> int:
         print(f"error: unknown charge mode {args.mode!r}", file=sys.stderr)
         return EXIT_USAGE
 
-    config = ChargeConfig(mode=mode, start=args.start, stop=args.stop)
+    try:
+        config = ChargeConfig(mode=mode, start=args.start, stop=args.stop)
+    except ValidationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
     try:
         service.control.set_charge_config(config)
     except Exception as exc:  # noqa: BLE001 - reported to the parent
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
-    print(f"applied {config.describe}")
+
+    # Read back through the same backend that wrote, so this is the firmware's
+    # reported value and not our request echoed back.
+    try:
+        observed = service.control.read_charge_config()
+    except Exception as exc:  # noqa: BLE001 - unverified is a failure, never a pass
+        print(
+            "error: the charge setting could not be verified: reading it back "
+            f"failed ({exc})",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+
+    print(
+        "observed: "
+        + (observed.describe if observed is not None else "(unreadable)")
+    )
+    mismatch = describe_charge_mismatch(config, observed)
+    if mismatch:
+        print(f"error: {mismatch}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"verified: firmware reports {config.describe}")
+    return EXIT_OK
+
+
+def _cmd_internal_charge_read(args: argparse.Namespace, service: XpsHelper) -> int:
+    """Hidden: print the charge configuration as JSON. For the privileged child.
+
+    The charge attribute can only be read elevated when the BIOS guards it, so an
+    unelevated process sees "unavailable" even though the installed helper can read
+    it perfectly well. This exists so the status panel can show the real setting
+    instead of a blank row, without the caller needing to be privileged.
+    """
+    try:
+        config = service.control.read_charge_config()
+    except Exception as exc:  # noqa: BLE001 - reported to the parent
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if config is None:
+        print("error: the firmware did not report a charge configuration", file=sys.stderr)
+        return EXIT_ERROR
+    print(
+        json.dumps(
+            {
+                "mode": config.mode.value,
+                "start": config.start,
+                "stop": config.stop,
+                "describe": config.describe,
+            }
+        )
+    )
     return EXIT_OK
 
 
@@ -426,7 +600,13 @@ def _cmd_thermal(args: argparse.Namespace, service: XpsHelper) -> int:
                 _print_json(tables.as_dict())
             else:
                 name = tables.current_mode_name or tables.current_mode
-                print(f"Thermal mode applied: {name}.")
+                # The read-back proves the index was STORED, not that the firmware
+                # ACTED on it. On this hardware the modes showed no measurable
+                # performance effect, so "applied" would overstate what is known.
+                print(
+                    f"Thermal mode stored and read back: {name} "
+                    "(effect unconfirmed on this hardware)."
+                )
             return EXIT_OK
         tables = service.read_thermal_mode()
     except thermal_mod.ThermalError as exc:
@@ -710,20 +890,41 @@ def _cmd_capabilities(args: argparse.Namespace, service: XpsHelper) -> int:
         log.debug("thermal capability probe failed: %s", exc)
 
     if args.json:
-        payload = caps.to_dict()
+        payload = _honest_capability_payload(caps)
         payload["dell_thermal_interface"] = (
             thermal_caps.to_dict() if thermal_caps is not None else None
         )
         _print_json(payload)
     else:
+        via_helper = _writes_go_through_helper()
         print(f"control backend   : {caps.control_backend}")
         print(f"telemetry backend : {caps.telemetry_backend}")
         print(f"thermal profiles  : {', '.join(p.value for p in caps.thermal_profiles) or 'none'}")
-        print(f"charge modes      : {', '.join(m.value for m in caps.charge_modes) or 'none'}")
-        print(f"custom thresholds : {'yes' if caps.supports_custom_thresholds else 'no'}")
-        print(f"advanced schedule : {'yes' if caps.supports_advanced_schedule else 'no'}")
+        # An unelevated probe is refused by the BIOS attribute interface, which used
+        # to print "none" -- reading as "this machine cannot set charge" when an
+        # installed helper sets it perfectly well. Say which is true.
+        charge_modes = ", ".join(m.value for m in caps.charge_modes)
+        if not charge_modes:
+            charge_modes = (
+                "available through the installed privileged helper "
+                "(direct read needs elevation)"
+                if via_helper
+                else "none"
+            )
+        print(f"charge modes      : {charge_modes}")
+        # Same reasoning as charge modes: the direct probe cannot see the attribute
+        # unelevated, but Custom thresholds are written and verified by the helper.
+        custom = "yes" if caps.supports_custom_thresholds else ("yes (via the helper)" if via_helper else "no")
+        print(f"custom thresholds : {custom}")
+        print(f"advanced schedule : {ADVANCED_SCHEDULE_NOT_IMPLEMENTED}")
+        print(f"advanced charge   : {ADVANCED_CHARGE_ENABLE_TOKEN_NOTE}")
         print(f"battery / temps / fans : {caps.battery_readable} / "
               f"{caps.temperatures_readable} / {caps.fans_readable}")
+        if via_helper:
+            print(
+                "write path        : privileged helper installed; thermal and charge "
+                "writes are performed and verified by it without a UAC prompt"
+            )
         if thermal_caps is not None:
             state = {
                 True: "present",
@@ -736,7 +937,8 @@ def _cmd_capabilities(args: argparse.Namespace, service: XpsHelper) -> int:
             print(f"Dell thermal iface: {state}"
                   + (f" ({classes})" if classes else ""))
             print("                    (what Dell Power Manager uses; XPS Helper "
-                  "does not write it yet)")
+                  "sets it with 'xps-helper thermal <mode>', stored and read back, "
+                  "effect unconfirmed on this hardware)")
         for note in caps.notes:
             print(f"note: {note}")
     return EXIT_OK
@@ -851,7 +1053,13 @@ def build_parser() -> argparse.ArgumentParser:
     charge.add_argument("--stop", type=int, help="Custom mode: stop charging at this %%.")
     charge.add_argument("--list", action="store_true", help="List supported charge modes.")
     charge.add_argument("--json", action="store_true", help="Emit JSON.")
-    charge.add_argument("--no-verify", action="store_true", help="Skip read-back verification.")
+    charge.add_argument(
+        "--no-verify", action="store_true",
+        help=(
+            "Skip the read-back only when this process performs the write itself. "
+            "Writes through the privileged helper are always verified by the helper."
+        ),
+    )
     charge.set_defaults(func=_cmd_charge)
 
     thermal = subparsers.add_parser(
@@ -893,14 +1101,21 @@ def build_parser() -> argparse.ArgumentParser:
     internal.add_argument("mode", nargs="?")
     internal.set_defaults(func=_cmd_internal_thermal)
 
-    # Hidden: the privileged child's fast charge path. No capability probe.
+    # Hidden: read the charge configuration while elevated, for the status panel.
+    internal_charge_read = subparsers.add_parser(
+        "internal-charge-read", add_help=False, help=argparse.SUPPRESS
+    )
+    internal_charge_read.set_defaults(func=_cmd_internal_charge_read)
+
+    # Hidden: the privileged child's fast charge path. No capability probe; it
+    # verifies its own write by reading the configuration back, because the
+    # unelevated parent cannot read the firmware to do it.
     internal_charge = subparsers.add_parser(
         "internal-charge", add_help=False, help=argparse.SUPPRESS
     )
     internal_charge.add_argument("mode")
     internal_charge.add_argument("--start", type=int, default=None)
     internal_charge.add_argument("--stop", type=int, default=None)
-    internal_charge.add_argument("--no-verify", action="store_true")
     internal_charge.set_defaults(func=_cmd_internal_charge)
 
     doctor = subparsers.add_parser(

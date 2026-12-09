@@ -16,7 +16,7 @@ from xpshelper.model import (
     ChargeMode,
     ThermalProfile,
 )
-from xpshelper.service import ConfigStore, Settings, XpsHelper
+from xpshelper.service import ConfigStore, Settings, XpsHelper, describe_charge_mismatch
 
 
 class SilentFailureControl:
@@ -93,6 +93,158 @@ def test_verification_can_be_skipped(tmp_store):
     service = XpsHelper(control=control, telemetry=MockBackend(), store=tmp_store)
     service.set_profile(ThermalProfile.QUIET, verify=False)
     assert control.writes == [("profile", "Quiet")]
+
+
+# ---------------------------------------------------------------------------
+# Charge verification: the read-back rule is one shared rule, and an
+# unreadable value is a failure rather than a pass.
+# ---------------------------------------------------------------------------
+def test_charge_mismatch_rule_matches_mode():
+    assert (
+        describe_charge_mismatch(
+            ChargeConfig(mode=ChargeMode.STANDARD), ChargeConfig(mode=ChargeMode.ADAPTIVE)
+        )
+        is not None
+    )
+
+
+def test_charge_mismatch_rule_matches_thresholds():
+    message = describe_charge_mismatch(
+        ChargeConfig(mode=ChargeMode.CUSTOM, start=60, stop=80),
+        ChargeConfig(mode=ChargeMode.CUSTOM, start=50, stop=60),
+    )
+    assert message is not None
+    assert "Thresholds did not stick" in message
+
+
+def test_charge_mismatch_rule_accepts_an_exact_match():
+    config = ChargeConfig(mode=ChargeMode.CUSTOM, start=60, stop=80)
+    assert describe_charge_mismatch(config, config) is None
+    assert (
+        describe_charge_mismatch(ChargeConfig(mode=ChargeMode.STANDARD), ChargeConfig(mode=ChargeMode.STANDARD))
+        is None
+    )
+
+
+def test_charge_mismatch_rule_treats_a_missing_readback_as_failure():
+    message = describe_charge_mismatch(ChargeConfig(mode=ChargeMode.STANDARD), None)
+    assert message is not None
+    assert "could not be verified" in message
+
+
+class UnreadableChargeControl(SilentFailureControl):
+    """Accepts the write but cannot report the value back."""
+
+    def read_charge_config(self):
+        return None
+
+
+def test_a_charge_write_without_a_readback_is_not_reported_as_success(tmp_store):
+    """Silence is not consent: no observation means no confirmed write."""
+    control = UnreadableChargeControl()
+    service = XpsHelper(control=control, telemetry=MockBackend(), store=tmp_store)
+
+    with pytest.raises(XpsHelperError, match="could not be verified"):
+        service.set_charge(ChargeMode.STANDARD)
+    assert control.writes == [("charge", "Standard")]
+
+
+class RaisingReadChargeControl(SilentFailureControl):
+    def read_charge_config(self):
+        raise OSError("firmware read refused")
+
+
+def test_a_failing_readback_is_not_reported_as_success(tmp_store):
+    control = RaisingReadChargeControl()
+    service = XpsHelper(control=control, telemetry=MockBackend(), store=tmp_store)
+
+    with pytest.raises(XpsHelperError, match="reading it back failed"):
+        service.set_charge(ChargeMode.STANDARD)
+
+
+# ---------------------------------------------------------------------------
+# Helper charge writes are verified by the child, unconditionally.
+# ---------------------------------------------------------------------------
+def _route_charge_writes_through_the_helper(monkeypatch, handler):
+    """Make the privileged helper look installed and this process unelevated."""
+    from xpshelper import privileged as priv
+
+    monkeypatch.setattr(priv, "is_installed", lambda task_name=priv.TASK_NAME: True)
+    monkeypatch.delenv(priv.ENV_PRIVILEGED_CHILD, raising=False)
+    monkeypatch.setattr("xpshelper.elevate.is_elevated", lambda: False)
+    monkeypatch.setattr(priv, "run_via_helper", handler)
+
+
+def test_helper_charge_write_never_disables_verification(monkeypatch, tmp_store):
+    """The helper path must never pass --no-verify to the child.
+
+    This is the regression guard for the shipped defect: the append made the
+    child exit 0 without reading the attribute back, while the parent reported
+    success and saved the setting.
+    """
+    from xpshelper import privileged as priv
+
+    captured: dict = {}
+
+    def fake_helper(command, **_kwargs):
+        captured["command"] = list(command)
+        return priv.HelperResult(exit_code=0)
+
+    _route_charge_writes_through_the_helper(monkeypatch, fake_helper)
+    service = XpsHelper(control=MockBackend(), telemetry=MockBackend(), store=tmp_store)
+    service.set_charge(ChargeMode.CUSTOM, start=60, stop=80)
+
+    command = captured["command"]
+    assert "internal-charge" in command, command
+    assert "--no-verify" not in command, command
+    assert command[command.index("internal-charge") + 1] == "Custom"
+    assert "60" in command and "80" in command
+    # Persisted only after the child reported a verified success.
+    assert ConfigStore(tmp_store.path).load().charge_mode == "Custom"
+
+
+def test_helper_charge_write_verifies_even_when_the_public_flag_says_skip(monkeypatch, tmp_store):
+    """``--no-verify`` is an in-process opt-out; the child still verifies.
+
+    The parent cannot read firmware unelevated, so honouring the flag on the
+    helper path would restore exactly the false-success bug.
+    """
+    from xpshelper import privileged as priv
+
+    captured: dict = {}
+
+    def fake_helper(command, **_kwargs):
+        captured["command"] = list(command)
+        return priv.HelperResult(exit_code=0)
+
+    _route_charge_writes_through_the_helper(monkeypatch, fake_helper)
+    service = XpsHelper(control=MockBackend(), telemetry=MockBackend(), store=tmp_store)
+    service.set_charge(ChargeMode.STANDARD, verify=False)
+
+    assert "--no-verify" not in captured["command"], captured["command"]
+
+
+def test_helper_charge_verification_failure_is_not_success_and_is_not_persisted(
+    monkeypatch, tmp_store
+):
+    from xpshelper import privileged as priv
+
+    def fake_helper(command, **_kwargs):
+        return priv.HelperResult(
+            exit_code=1,
+            stderr=(
+                "error: The firmware reported Standard after we asked for Adaptive. "
+                "The change did not take effect."
+            ),
+        )
+
+    _route_charge_writes_through_the_helper(monkeypatch, fake_helper)
+    service = XpsHelper(control=MockBackend(), telemetry=MockBackend(), store=tmp_store)
+
+    with pytest.raises(XpsHelperError, match="did not take effect"):
+        service.set_charge(ChargeMode.ADAPTIVE)
+    # A failed/unverified helper write must not be saved as the user's setting.
+    assert ConfigStore(tmp_store.path).load().charge_mode is None
 
 
 # ---------------------------------------------------------------------------

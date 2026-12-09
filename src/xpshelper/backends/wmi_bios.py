@@ -64,7 +64,18 @@ log = logging.getLogger(__name__)
 #: Attributes this app cares about, per feature.
 THERMAL_ATTRIBUTE_CANDIDATES = ("ThermalManagement",)
 CHARGE_ATTRIBUTE_CANDIDATES = ("PrimaryBattChargeCfg", "PrimaryBatteryChargeCfg")
+#: ``AdvBatteryChargeCfg`` is only the advanced-charge *enable/disable token*
+#: (possible values ``Disabled`` / ``Enabled``). The per-day schedule lives in
+#: Dell's separate class-8 advanced-charge configuration, which this app can
+#: neither read nor write, so the attribute's presence is NOT schedule support.
 ADV_CHARGE_ATTRIBUTE = "AdvBatteryChargeCfg"
+#: Unconditional: until a read+write+read-back path for the per-day schedule
+#: exists, no probe result may claim the feature is available.
+ADVANCED_SCHEDULE_NOT_IMPLEMENTED = (
+    "The per-day advanced charge schedule is not implemented: this app has no "
+    "read or write path for Dell's advanced-charge configuration, so the "
+    "schedule is never reported as available."
+)
 
 #: Custom ("charge between N% and M%") mode is *not* expressed as a single
 #: ``Custom:60-80`` token over WMI-ACPI. Verified against an XPS 13 7390 2-in-1
@@ -653,10 +664,18 @@ class WmiBiosBackend:
     # -- capabilities -----------------------------------------------------
     def probe(self, *, use_cache: bool = True) -> Capabilities:
         caps = Capabilities(control_backend=self.name)
+        # A schedule capability is not a firmware attribute: it is an
+        # implementation. This app has no read/write path for Dell's per-day
+        # advanced-charge configuration, so the answer is False on every path
+        # below -- including the early returns, before any attribute is read.
+        # (The enable token is reported separately in the notes; treating its
+        # presence as schedule support made this flag flip with elevation.)
+        caps.supports_advanced_schedule = False
         data = self._snapshot(use_cache=use_cache)
 
         if not self.available:
             caps.notes.append("Native BIOS interface is only available on Windows.")
+            caps.notes.append(ADVANCED_SCHEDULE_NOT_IMPLEMENTED)
             caps.supports_thermal = False
             caps.supports_charge = False
             return caps
@@ -678,6 +697,7 @@ class WmiBiosBackend:
             # and present working-looking buttons that always error.
             caps.supports_thermal = False
             caps.supports_charge = False
+            caps.notes.append(ADVANCED_SCHEDULE_NOT_IMPLEMENTED)
             return caps
 
         api = data.get("api") or "unknown"
@@ -729,7 +749,25 @@ class WmiBiosBackend:
             )
 
         adv = find_attribute(entries, (ADV_CHARGE_ATTRIBUTE,))
-        caps.supports_advanced_schedule = adv is not None
+        # Keep the schedule capability False regardless of the probe result, and
+        # report the enable token for what it is. Its presence (and even its
+        # readability) varies with elevation, which is exactly why it must not
+        # be the thing "advanced schedule" is derived from.
+        caps.supports_advanced_schedule = False
+        if adv is not None:
+            token_value = current_value(adv)
+            caps.notes.append(
+                f"Advanced charge enable token ({ADV_CHARGE_ATTRIBUTE}) is present"
+                + (f" and currently reads {token_value!r}" if token_value else "")
+                + ". That token only enables or disables advanced charge. "
+                + ADVANCED_SCHEDULE_NOT_IMPLEMENTED
+            )
+        else:
+            caps.notes.append(
+                f"This BIOS does not list {ADV_CHARGE_ATTRIBUTE}, so advanced "
+                f"charge cannot be enabled or disabled here. "
+                + ADVANCED_SCHEDULE_NOT_IMPLEMENTED
+            )
         return caps
 
     # -- reads ------------------------------------------------------------

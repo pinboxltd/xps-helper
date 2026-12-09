@@ -190,6 +190,25 @@ def hwinfo_sensors() -> list[VendorSensor]:
     return []
 
 
+def hwinfo_temperature_sensors() -> list[VendorSensor]:
+    """Temperature rows from HWiNFO's registry report, or nothing.
+
+    This is the last third-party fallback for temperatures when no WMI provider
+    answers. HWiNFO is optional: it only publishes this key when the user turns
+    on "Report to Registry", so an empty list is the normal answer when HWiNFO
+    is absent or not configured.
+
+    Values outside a physically plausible -20..150 C are dropped, on top of the
+    fail-closed row parsing in :func:`hwinfo_sensors`: a mis-parsed registry
+    value must never become a temperature reading.
+    """
+    return [
+        sensor
+        for sensor in hwinfo_sensors()
+        if sensor.kind == KIND_TEMPERATURE and -20.0 <= sensor.value <= 150.0
+    ]
+
+
 def _decode(value, value_type) -> object:
     if isinstance(value, bytes):
         try:

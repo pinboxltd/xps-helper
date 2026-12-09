@@ -22,6 +22,26 @@ try {
         throw "No interpreter at $python. Create the venv first (see README)."
     }
 
+    # PyInstaller is pinned in pyproject.toml ([project.optional-dependencies].build)
+    # so a release build cannot change packer behaviour without a reviewable edit.
+    # Refuse to build with any other version rather than silently producing a
+    # binary the CI pin was never tested against.
+    $wantedPyInstaller = & $python -c "import tomllib, pathlib; deps = tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['optional-dependencies']['build']; pins = [d for d in deps if d.lower().startswith('pyinstaller==')]; assert len(pins) == 1, 'pyproject.toml must pin exactly one pyinstaller==X.Y.Z in [project.optional-dependencies].build'; print(pins[0].split('==', 1)[1])"
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not read a single pyinstaller==X.Y.Z pin from pyproject.toml ([project.optional-dependencies].build).'
+    }
+    $wantedPyInstaller = "$wantedPyInstaller".Trim()
+
+    $installedPyInstaller = (& $python -m PyInstaller --version 2>&1 | Select-Object -Last 1)
+    if ($LASTEXITCODE -ne 0) {
+        throw ("PyInstaller is not installed in the venv. Run: {0} -m pip install '.[gui,build]'" -f $python)
+    }
+    $installedPyInstaller = "$installedPyInstaller".Trim()
+    if ($installedPyInstaller -ne $wantedPyInstaller) {
+        throw ("PyInstaller {0} is installed, but pyproject.toml pins {1}; refusing to build. Run: {2} -m pip install '.[gui,build]'" -f $installedPyInstaller, $wantedPyInstaller, $python)
+    }
+    Write-Host "  pyinstaller: $installedPyInstaller (pinned in pyproject.toml)"
+
     if (-not $SkipTests) {
         Write-Host '== tests ==' -ForegroundColor Cyan
         & $python -m pytest -q
@@ -57,8 +77,15 @@ try {
     $elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
     if ($elevated) {
-        & $exe --version
+        # What the source claims is what this build must report. A binary that
+        # disagrees is the v0.7.1/v0.7.2 failure, so fail here instead of shipping.
+        $expectedVersion = (& $python -c "import sys; sys.path.insert(0, 'src'); from xpshelper.constants import APP_VERSION; print(APP_VERSION)").Trim()
+        $versionOutput = (& $exe --version 2>&1 | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { throw 'The built executable does not run.' }
+        if (-not $versionOutput.Contains($expectedVersion)) {
+            throw ("The built executable reports '{0}' but the source says version {1}." -f $versionOutput, $expectedVersion)
+        }
+        Write-Host "  runtime: --version -> $versionOutput"
 
         # The privileged child is dispatched with -m, which a frozen exe must
         # interpret itself. With no pending request it fails by design, and it

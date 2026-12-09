@@ -18,6 +18,7 @@ that would have caught it.
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,20 @@ from xpshelper.gui import app as gui_app
 from xpshelper.model import ChargeMode
 
 APP_PATH = Path(gui_app.__file__)
+
+
+def test_app_source_no_longer_claims_wattage_or_reported_figures():
+    """``_set_thermal_detail`` used to document wattages that never existed.
+
+    The firmware exposes no power figure and a paired benchmark found no
+    measurable throughput effect, so neither the code nor its comments may
+    reintroduce a per-mode wattage or call one a "reported figure". The detail
+    text itself must come from ``thermal.THERMAL_MODE_DETAILS``.
+    """
+    source = APP_PATH.read_text(encoding="utf-8")
+    assert not re.search(r"\b\d+(?:\.\d+)?\s*(?:w|watt|watts)\b", source, re.IGNORECASE)
+    assert "reported figures" not in source
+    assert "costs in watts" not in source
 
 
 def _class_methods() -> dict[str, int]:
@@ -79,7 +94,7 @@ def test_select_charge_mode_accepts_the_strings_the_buttons_pass(mode):
     window._charge_buttons = {}
     window._mark_selected = lambda *_a, **_k: None
     window._on_charge_mode_changed = lambda: None
-    window._on_apply_charge = lambda: None
+    window._on_apply_charge = lambda *_a, **_k: None
 
     window._select_charge_mode(mode.value)  # must not raise
     assert window._charge_var.value == mode.value
@@ -92,7 +107,7 @@ def test_select_charge_mode_accepts_the_enums_the_tray_passes(mode):
     window._charge_buttons = {}
     window._mark_selected = lambda *_a, **_k: None
     window._on_charge_mode_changed = lambda: None
-    window._on_apply_charge = lambda: None
+    window._on_apply_charge = lambda *_a, **_k: None
 
     window._select_charge_mode(mode)  # must not raise
     assert window._charge_var.value == mode.value
@@ -104,7 +119,7 @@ def test_select_charge_mode_ignores_an_unknown_value():
     window._charge_buttons = {}
     window._mark_selected = lambda *_a, **_k: None
     window._on_charge_mode_changed = lambda: None
-    window._on_apply_charge = lambda: None
+    window._on_apply_charge = lambda *_a, **_k: None
 
     window._select_charge_mode("NotAChargeMode")  # must not raise
     assert window._charge_var.value is None

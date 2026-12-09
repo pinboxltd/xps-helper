@@ -175,6 +175,41 @@ def _package_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def describe_charge_mismatch(
+    requested: ChargeConfig, observed: ChargeConfig | None
+) -> str | None:
+    """Explain why a charge read-back does not match the request, or None if it does.
+
+    One rule, shared by both halves of the write. The in-process verifier uses it,
+    and so does the privileged helper's ``internal-charge`` child -- whose verdict
+    is the *only* verification the parent ever sees, because an unelevated parent
+    cannot read firmware to check the child's work itself.
+
+    A missing read-back is a mismatch, never a pass. "We could not read it" and "it
+    matches" are different outcomes, and treating the first as success is exactly
+    the false-success class this module exists to prevent.
+    """
+    if observed is None:
+        return (
+            "The charge setting could not be verified: the firmware returned no "
+            "charge configuration to read back."
+        )
+    if observed.mode != requested.mode:
+        return (
+            f"The firmware reported {observed.describe} after we asked for "
+            f"{requested.describe}. The change did not take effect."
+        )
+    if requested.mode.needs_thresholds and (observed.start, observed.stop) != (
+        requested.start,
+        requested.stop,
+    ):
+        return (
+            f"Thresholds did not stick: firmware reports {observed.start}-"
+            f"{observed.stop}%, requested {requested.start}-{requested.stop}%."
+        )
+    return None
+
+
 class XpsHelper:
     """High-level facade used by both the CLI and the GUI."""
 
@@ -249,7 +284,62 @@ class XpsHelper:
             model=self.model,
             is_dell=self._is_dell,
         )
+        # The charge attribute can only be read elevated on this model, so an
+        # unelevated process gets None and the panel showed "unavailable" even
+        # though the installed helper can read it fine. Fill it in through the
+        # helper rather than leaving a blank row the user cannot explain.
+        if status.charge is None and self._should_use_helper():
+            charge = self._read_charge_via_helper()
+            if charge is not None:
+                status.charge = charge
+                status.warnings = [
+                    warning
+                    for warning in status.warnings
+                    if "charge configuration" not in warning.lower()
+                ]
         return status
+
+    def _read_charge_via_helper(self) -> "ChargeConfig | None":
+        """Read the charge configuration through the privileged helper.
+
+        Returns None when the helper cannot supply it; the caller keeps its own
+        "unavailable" result rather than inventing a value.
+        """
+        import json as _json
+
+        from . import privileged as priv
+
+        try:
+            result = priv.run_via_helper(priv.self_invocation(["internal-charge-read"]))
+        except Exception as exc:  # noqa: BLE001 - a read must never break status
+            log.debug("charge read through the helper failed: %s", exc)
+            return None
+        if not result.ok:
+            log.debug(
+                "charge read through the helper failed: %s",
+                (result.stderr or result.stdout or "").strip()[:200],
+            )
+            return None
+        payload = None
+        for line in reversed((result.stdout or "").splitlines()):
+            if line.lstrip().startswith("{"):
+                payload = line
+                break
+        if payload is None:
+            return None
+        try:
+            data = _json.loads(payload)
+            mode = ChargeMode.from_token(str(data.get("mode") or ""))
+            if mode is None:
+                return None
+            return ChargeConfig(
+                mode=mode,
+                start=data.get("start"),
+                stop=data.get("stop"),
+            )
+        except (ValueError, TypeError) as exc:  # noqa: BLE001
+            log.debug("could not decode the helper's charge report: %s", exc)
+            return None
 
     # -- writes -----------------------------------------------------------
     def set_profile(
@@ -259,7 +349,12 @@ class XpsHelper:
         persist: bool = True,
         verify: bool = True,
     ) -> ThermalProfile:
-        """Apply a thermal profile and confirm the firmware accepted it."""
+        """Apply a thermal profile and read it back to confirm it was stored.
+
+        The read-back proves the firmware holds the requested value; it does not
+        prove the firmware acted on it. On this hardware the thermal modes showed
+        no measurable performance effect, so "stored" is all that is claimed.
+        """
         target = self._resolve_profile(profile)
         self._ensure_controllable()
 
@@ -397,7 +492,18 @@ class XpsHelper:
         persist: bool = True,
         verify: bool = True,
     ) -> ChargeConfig:
-        """Apply a charge configuration and confirm the firmware accepted it."""
+        """Apply a charge configuration and read it back to confirm it stuck.
+
+        On the privileged-helper path the child performs the read-back (an
+        unelevated parent cannot), and refuses to exit 0 unless the firmware
+        reports exactly what was requested; settings are persisted only after that
+        verified success. In-process, :meth:`_verify_charge` does the same check.
+
+        ``verify=False`` is the public ``charge --no-verify`` opt-out for the
+        in-process path only. It never disables the helper child's verification:
+        the parent has no way to verify that write itself, so a silent opt-out
+        there would recreate the false-success bug this method exists to prevent.
+        """
         target = self._resolve_charge(config, start=start, stop=stop)
         self._ensure_controllable()
 
@@ -478,8 +584,6 @@ class XpsHelper:
         except Exception:  # noqa: BLE001 - never let this break a write
             return False
 
-        import sys as _sys
-
         if kind == "charge":
             # The child runs a dedicated internal command rather than the public
             # "charge" one. The public command re-probes every BIOS attribute
@@ -494,15 +598,25 @@ class XpsHelper:
         else:  # pragma: no cover - profiles cannot use this path yet
             return False
 
-        # The child applies the same command; no need to verify twice.
-        cli.append("--no-verify")
+        # Verification is NOT optional here and must not be delegated away.
+        #
+        # This used to append "--no-verify", which made the child write the BIOS
+        # attribute and exit 0 without reading it back; the parent then reported
+        # success and saved the setting -- directly contradicting the promise that
+        # a write is not successful until it is read back. The parent cannot do the
+        # read itself (an unelevated process is refused by the firmware), so the
+        # child always verifies and exits non-zero on any mismatch, and success is
+        # only ever reported when it did. The child is the only path by which this
+        # write can be verified end to end, which is why it is unconditional.
         result = priv.run_via_helper(cli)
         if not result.ok:
             raise XpsHelperError(
                 "The privileged helper could not change the setting: "
                 f"{(result.stderr or result.stdout or '').strip()[:300]}"
             )
-        log.info("charge configuration applied via the privileged helper")
+        log.info(
+            "charge configuration applied and verified by the privileged helper"
+        )
         return True
 
     def _verify_profile(self, target: ThermalProfile) -> None:
@@ -521,27 +635,25 @@ class XpsHelper:
             )
 
     def _verify_charge(self, target: ChargeConfig) -> None:
+        """Read the charge setting back and refuse to call the write successful if
+        it did not stick.
+
+        This is the in-process half of the tool's central promise. The helper path
+        cannot use it (an unelevated parent is refused by the firmware), so the
+        privileged child performs the same comparison itself and its exit code is
+        what this process trusts -- see :func:`describe_charge_mismatch`.
+        """
         try:
             actual = self.control.read_charge_config()
-        except Exception as exc:  # noqa: BLE001
-            log.debug("could not read back charge config: %s", exc)
-            return
-        if actual is None:
-            return
-        # Compare the mode; some BIOSes normalise custom thresholds slightly.
-        if actual.mode != target.mode:
+        except Exception as exc:  # noqa: BLE001 - any read failure means unverified
             raise XpsHelperError(
-                f"The firmware reported {actual.describe} after we asked for "
-                f"{target.describe}. The change did not take effect."
-            )
-        if target.mode.needs_thresholds and (actual.start, actual.stop) != (
-            target.start,
-            target.stop,
-        ):
-            raise XpsHelperError(
-                f"Thresholds did not stick: firmware reports {actual.start}-"
-                f"{actual.stop}%, requested {target.start}-{target.stop}%."
-            )
+                "The charge setting could not be verified: reading it back failed "
+                f"({exc}). Treating this as a failure because success cannot be "
+                "confirmed."
+            ) from exc
+        mismatch = describe_charge_mismatch(target, actual)
+        if mismatch:
+            raise XpsHelperError(mismatch)
 
     # -- startup / power-change re-application ---------------------------
     def apply_saved(self) -> list[str]:

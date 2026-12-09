@@ -36,6 +36,153 @@ refusing when a shell is attached, refusing when a process cannot be inspected, 
 case-insensitive name comparison, and that a source run never touches the console.
 # Changelog
 
+## v0.8.0
+
+A four-agent review was run against this tool: Dell's own assemblies, the hardware,
+the code, and the product. It found that the firmware layer was already correct and
+that the tool nevertheless could not be trusted, because it failed dishonestly in
+several places. This release fixes those, and fixes the measurement claims.
+
+The review itself is in `docs/review/` -- see `REVIEW-SUMMARY.md`. It is worth
+reading before this entry, because most of what follows exists to make the tool
+agree with it.
+
+### The privileged helper could drop a write and report a phantom failure
+
+The helper used one shared request file and a scheduled task registered
+`-MultipleInstances IgnoreNew`, so two overlapping privileged operations collided:
+the second overwrote the first's request (silently dropping it) and the loser waited
+out the full 180-second timeout before reporting failure. The request file was not
+deleted on timeout either, so a write reported as failed could still execute later.
+An empty or unparseable exit-code file was parsed as **success**.
+
+Now: unique per-call request files, an OS-owned cross-process lock around the whole
+round trip, atomic claiming so a request executes at most once, unconditional
+cleanup in `finally`, and a strict exit-code sentinel where missing/empty/invalid
+means failure. The install self-test now exercises the command that is actually
+registered, and a failing self-test fails the install instead of reporting success.
+
+Verified on the machine: two genuinely concurrent privileged calls both succeed in
+~11 s total, where both previously timed out.
+
+### Every write is now verified end to end
+
+Charge writes through the helper were sent with `--no-verify`, so the child wrote
+the BIOS attribute and exited 0 without reading it back -- and the parent reported
+success. That contradicted the README's promise that a write is not successful until
+it is read back. The child now reads the configuration back, compares it with the
+request, prints the observed value and exits non-zero on any mismatch; settings are
+persisted only after that verified success. The in-process path is strict as well.
+
+### The disproven "~11 W CPU power cap" claim is gone
+
+Earlier releases claimed Quiet/Cool cap CPU power at about 11 W. That was never
+measured on this hardware, and a proper measurement disproved the direction it
+implied. The text has been removed from `model.py`, the CLI, the README and
+`CREDITS.md`, along with the `caps_cpu_power` API, and a regression test now forbids
+such wording from returning.
+
+### What the thermal modes actually do, stated honestly
+
+The modes are **stored** by the firmware and verified by read-back; they persist
+across idle and sleep/resume. They have **no measurable effect on CPU throughput** on
+this machine: a paired ABBA benchmark across all 8 logical CPUs (9 pairs) measured a
+mean Quiet-minus-Ultra difference of **+0.23 %** (95 % CI -2.72 % to +3.19 %), so
+any tens-of-percent power-limit effect is excluded. Fan speed, skin temperature and
+package power are unreadable on this unit, so a fan-only effect cannot be ruled out.
+
+The UI and CLI now say exactly that -- "stored and read back, effect unconfirmed on
+this hardware" -- instead of implying a performance change. The previous caveat's
+claim that results landed "within about 2-8 %" was also wrong: measured run-to-run
+spread is 16-46 %.
+
+Dead code removed: the duplicate `USTT_LAYOUT_CONFIRMED` gate (defined twice, read
+by nothing, so the "writes are gated" claim was fiction) and the unused `aac`
+parameter. Dell never sends a non-null AAC either, so its absence was never the
+missing step.
+
+### The GUI no longer shows false or frozen state
+
+- A dropped background poll could leave `_refresh_in_flight` set forever, freezing
+  the status panel. The flag is now always released, including when the handler
+  raises.
+- The thermal mode was read once and never again, so a change made in Dell Power
+  Manager left the wrong button highlighted. It is re-read periodically (~1 minute).
+- With the helper installed, the window claimed writes "will be refused" and greyed
+  out charge controls that work. It now names the helper as the write path, keeps
+  the controls enabled, and does not offer a pointless elevation restart.
+- A failed write left the clicked mode marked as selected. Selection is now applied
+  only after success and reverted on failure.
+- Disabling the thermal group never actually disabled it (it called `configure` on a
+  Canvas, which raised and was swallowed).
+
+### The status panel and capability report now tell the truth
+
+- Charge showed "unavailable" whenever the process was unelevated, even though the
+  installed helper can read it. It is now read through a hidden
+  `internal-charge-read` child command.
+- The capability report printed "charge modes: none" and "custom thresholds: no" in
+  the same situation. It now says the modes are available through the installed
+  helper, and prints which write path will be used.
+- "advanced schedule: yes" was a false claim: it was inferred from an
+  enable/disable token, while no per-day schedule read or write path exists. It now
+  reports `not implemented (no read or write path)` and separates the enable token
+  from the schedule.
+- `doctor` said thermal profiles "cannot be changed on this model" while also saying
+  the thermal interface was present and used; and it blamed missing temperatures on
+  elevation even when elevated. Both corrected.
+
+### Temperature sensors: a real bug behind the "no sensors" report
+
+DPTF `EsifDeviceInformation` returned nothing, and the tool concluded "no sensors".
+The actual bug: an unelevated read is **refused with "Access denied"**, and the
+probe swallowed errors, so a refusal was indistinguishable from an empty class. The
+probe now uses `-ErrorAction Stop` and captures the error, tries every provider in
+order (DPTF, LibreHardwareMonitor, OpenHardwareMonitor, Dell Command | Monitor,
+HWiNFO registry, ACPI zone), and when none answers it says so plainly, names the
+providers tried, and does not blame elevation when the process is already elevated.
+
+DPTF is working again after the 9 December reboot (8 zone readings). The zero-zone
+period was a boot-session condition, not a code defect.
+
+### Battery health now works
+
+Health was null because it read `BatteryStaticData.DesignedCapacity`, which fails on
+this machine even elevated. Design capacity is now read from SMBIOS type 22 and
+health is computed as full-charge / design, labelled design-relative: **90.4 %** on
+this unit (45167 / 49980 mWh), matching Dell Power Manager's 90 %. When no source
+works, the reason names each source and its error instead of silently reporting
+null.
+
+### Release integrity
+
+- CI now fails before building when the pushed tag does not match `APP_VERSION` and
+  `pyproject.toml`, and the Windows job asserts the frozen executable reports that
+  version. This is the guard that did not exist when v0.7.1 and v0.7.2 shipped
+  claiming 0.7.0.
+- PyInstaller is pinned (6.22.3) so a release cannot change build behaviour silently.
+- `scripts/bump_version.py` is repo-relative instead of hardcoding one developer's
+  checkout path.
+
+### Tests
+
+**658 passed**, 6 skipped. Notable new coverage: helper concurrency and cleanup,
+strict sentinel parsing, end-to-end charge verification, the dead-gate removal, real
+write-frame assertions replacing an assertion that could never fail
+(`assert ... or True`), GUI refresh lifecycle and selection revert, sensor provider
+fallbacks and the no-source path, SMBIOS type 22 decoding, and prohibitions on the
+removed wattage claims returning.
+
+### Still not implemented
+
+Feature parity with Dell Power Manager remains incomplete and is scoped in
+`docs/review/PARITY-PLAN.md`: Battery Extender (its "reduce CPU power" option is in
+fact the Quiet thermal write this tool already performs), advanced charge schedule
+writes, battery health via the firmware, and alerts. Active Acoustics Controller is
+deliberately **not** implemented and is reported as unsupported: Dell never sends a
+non-null AAC value and the semantics are undocumented, so a toggle would either be a
+no-op or an unvalidatable firmware write.
+
 ## v0.7.4
 
 ### The thermal modes do not measurably do anything here

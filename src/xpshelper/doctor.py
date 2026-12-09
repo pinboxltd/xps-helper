@@ -137,6 +137,36 @@ def _as_errors(data: dict[str, Any]) -> list[str]:
     return [str(raw)]
 
 
+def _is_elevated_now() -> bool | None:
+    """Whether this process is elevated, or None when it cannot be determined.
+
+    Used only for wording: a missing temperature reading must not be blamed on
+    elevation without checking, because on this hardware the DPTF zones can be
+    empty even when the read is elevated.
+    """
+    try:
+        from .elevate import is_elevated
+
+        return bool(is_elevated())
+    except Exception:  # noqa: BLE001 - diagnostics must never crash on a probe
+        return None
+
+
+def _privileged_helper_installed() -> bool:
+    """Whether the no-prompt privileged helper is registered.
+
+    Matters for the verdict: an unelevated process cannot use the direct
+    BIOS-attribute path, but an installed helper can perform the write without
+    elevation, so "control is unavailable" would be false.
+    """
+    try:
+        from . import privileged as priv
+
+        return bool(priv.is_installed())
+    except Exception:  # noqa: BLE001 - diagnostics must never crash on a probe
+        return False
+
+
 def run_doctor(service: XpsHelper, *, include_raw: bool = True) -> DoctorReport:
     report = DoctorReport()
 
@@ -255,8 +285,12 @@ def run_doctor(service: XpsHelper, *, include_raw: bool = True) -> DoctorReport:
             else:
                 report.add(
                     "Current thermal profile", INFO,
-                    "Not applicable: this model does not expose a thermal-profile "
-                    "attribute.",
+                    "Not applicable to this BIOS: it exposes no ThermalManagement "
+                    "attribute, so no thermal-profile value can be read or set "
+                    "through it. The performance mode is changed through Dell's "
+                    "separate ACPI-WMI USTT interface instead ('xps-helper "
+                    "thermal'), which is implemented and verified by reading the "
+                    "mode back.",
                 )
         except Exception as exc:  # noqa: BLE001
             report.add("Current thermal profile", WARN, f"Could not read it: {exc}")
@@ -299,14 +333,26 @@ def run_doctor(service: XpsHelper, *, include_raw: bool = True) -> DoctorReport:
             " | ".join(f"{t.name}: {t.celsius:.1f}C" for t in temps[:5]),
         )
     else:
-        report.add(
-            "Temperatures",
-            WARN,
-            "No temperature sensor returned a value. Reading them needs "
-            "administrator rights: the Intel DPTF zones "
-            "(root\\wmi :: EsifDeviceInformation) are empty unelevated. The "
-            "packaged xps-helper.exe requests elevation at launch.",
+        detail = (
+            "No temperature source is currently available on this machine. Tried: "
+            "Intel DPTF zones (root\\wmi :: EsifDeviceInformation), ACPI thermal "
+            "zones, Dell Command | Monitor (DCIM_NumericSensor), and "
+            "LibreHardwareMonitor/OpenHardwareMonitor/HWiNFO. None reported a value."
         )
+        elevated = _is_elevated_now()
+        if elevated is True:
+            detail += (
+                " This process is elevated, so access rights are not the problem: "
+                "the providers above simply returned nothing. The DPTF zones can be "
+                "empty even when read elevated."
+            )
+        elif elevated is False:
+            detail += (
+                " The DPTF zones need administrator rights and this process is not "
+                "elevated, so an elevated read may help -- but note that they can "
+                "also be empty when elevated."
+            )
+        report.add("Temperatures", WARN, detail)
 
     fans = []
     try:
@@ -379,7 +425,8 @@ def run_doctor(service: XpsHelper, *, include_raw: bool = True) -> DoctorReport:
     # -- Dell's second thermal interface -----------------------------------
     # Worth reporting separately from the BIOS-attribute path, because on models
     # where ThermalManagement is absent this is the interface Dell Power Manager
-    # actually uses. It is probed read-only; writes are gated (see thermal.py).
+    # actually uses. It is probed read-only here; writes go through
+    # 'xps-helper thermal' and are verified by reading the mode back.
     report.add(*_thermal_interface_check())
 
     # -- verdict ----------------------------------------------------------
@@ -397,14 +444,29 @@ def run_doctor(service: XpsHelper, *, include_raw: bool = True) -> DoctorReport:
             if check.name == "Native BIOS interface (WMI-ACPI)"
         )
         if denied:
-            report.add(
-                "Verdict",
-                FAIL,
-                "Control is unavailable *only because the app is not elevated*. "
-                "The firmware interface is present. Re-run as administrator "
-                "(try 'xps-helper --elevate doctor'), or use the GUI, which offers "
-                "to elevate itself. Monitoring already works.",
-            )
+            if _privileged_helper_installed():
+                # The direct BIOS-attribute path is denied unelevated, but the
+                # helper does not need elevation, so saying "control is
+                # unavailable" would contradict the tool's own behaviour.
+                report.add(
+                    "Verdict",
+                    WARN,
+                    "The direct BIOS-attribute path is refused because the app is "
+                    "not elevated, but the installed privileged helper performs "
+                    "charge and thermal writes without elevation, so those still "
+                    "work. Re-run as administrator (or use the GUI) if you want "
+                    "the direct path and this report to show the BIOS attributes. "
+                    "Monitoring already works.",
+                )
+            else:
+                report.add(
+                    "Verdict",
+                    FAIL,
+                    "Control is unavailable *only because the app is not elevated*. "
+                    "The firmware interface is present. Re-run as administrator "
+                    "(try 'xps-helper --elevate doctor'), or use the GUI, which offers "
+                    "to elevate itself. Monitoring already works.",
+                )
         else:
             report.add(
                 "Verdict",
@@ -487,14 +549,28 @@ def _doctor_wmi_bios(report: DoctorReport, backend: "WmiBiosBackend", include_ra
         entry = find_attribute(entries, candidates)
         if entry is None:
             # Not a failure of the app: this model simply does not have the
-            # attribute. Say which attribute and what it means for the user.
-            report.add(
-                title,
-                INFO,
-                f"This BIOS does not list {candidates[0]} among its attributes, so "
-                f"{title.lower()} cannot be changed on this model. That is a "
-                "firmware limitation, not a configuration problem.",
-            )
+            # attribute. Say which attribute and what that means for the user.
+            if kind is ThermalProfile:
+                # Don't stop at "not applicable": on exactly these models the
+                # mode is set through Dell's other thermal interface, which the
+                # tool implements and verifies.
+                report.add(
+                    title,
+                    INFO,
+                    f"This BIOS does not list {candidates[0]} among its attributes, "
+                    "so there is no thermal-profile value to change. The "
+                    "performance mode is still settable: XPS Helper uses Dell's "
+                    "separate ACPI-WMI USTT interface instead ('xps-helper "
+                    "thermal'), implemented and verified by reading the mode back.",
+                )
+            else:
+                report.add(
+                    title,
+                    INFO,
+                    f"This BIOS does not list {candidates[0]} among its attributes, "
+                    f"so {title.lower()} cannot be changed on this model. That is a "
+                    "firmware limitation, not a configuration problem.",
+                )
             continue
         values = possible_values(entry, entries)
         detail = (
@@ -520,7 +596,8 @@ def _thermal_interface_check() -> tuple[str, str, str]:
     ``ThermalManagement`` attribute, yet Dell Power Manager changes the thermal
     mode. It uses a separate transport (``root\\wmi :: BFn.DoBFn`` with a ``BDat``
     buffer carrying an Intel DPTF USTT command). This check reports whether that
-    interface is present, and is explicit that *writes* are not yet enabled.
+    interface is present; XPS Helper writes it through ``xps-helper thermal`` and
+    verifies a write by reading the mode back.
     """
     try:
         from . import thermal
@@ -564,9 +641,10 @@ def _thermal_interface_check() -> tuple[str, str, str]:
         "Dell thermal interface",
         OK,
         f"Present (AcpiWmiSupported, {classes}) and it is what Dell Power Manager "
-        "uses to set the thermal mode. XPS Helper reads and writes it directly, so "
-        "on a model with no ThermalManagement BIOS attribute this is the route the "
-        "'xps-helper thermal' command and the window's thermal buttons use.",
+        "uses to set the thermal mode. XPS Helper reads and writes it directly and "
+        "verifies a write by reading the mode back, so on a model with no "
+        "ThermalManagement BIOS attribute this is the route the 'xps-helper "
+        "thermal' command and the window's thermal buttons use.",
     )
 
 

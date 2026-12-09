@@ -28,6 +28,7 @@ from ..errors import XpsHelperError
 from ..logsetup import setup_logging
 from ..model import (
     BatteryStatus,
+    ChargeConfig,
     ChargeMode,
     SystemStatus,
     ThermalProfile,
@@ -84,6 +85,17 @@ def status_rows(status: SystemStatus) -> list[tuple[str, str]]:
 #: ``thermal.THERMAL_MODES``.
 THERMAL_MODE_ORDER = ("Balanced", "Cool", "Quiet", "Ultra")
 
+#: How many status polls occur between re-reads of the thermal mode.
+#:
+#: The read is a multi-second WMI round trip (about 5 s on the test unit, and it
+#: may go through the privileged helper), so repeating it on every poll would
+#: keep the window permanently busy. Twelve polls is roughly once a minute at the
+#: default five-second interval -- frequent enough that a mode changed in Dell
+#: Power Manager is picked up, infrequent enough not to hammer the firmware.
+#: ``HelperWindow._thermal_refresh_every`` is set from this in the constructor and
+#: may be overridden (0 disables re-reading entirely, which tests use).
+THERMAL_MODE_REFRESH_POLLS = 12
+
 
 def _normalise(value) -> str:
     """Reduce an enum, token or string to a comparable string.
@@ -122,16 +134,32 @@ class HelperWindow:
         self._refresh_handle = None
         self._busy = False
         self._photo = None
-        # Set once the thermal mode has been read for the first time. The read is
-        # a multi-second WMI round trip, so it is not repeated on every poll.
+        # Whether the thermal mode has been read at least once, and how many status
+        # polls have happened since the last read. The read is a multi-second WMI
+        # round trip, so it is refreshed every THERMAL_MODE_REFRESH_POLLS polls
+        # instead of on every one; a mode changed in Dell's own app must not leave
+        # the wrong button highlighted forever.
         self._thermal_read_done = False
+        self._thermal_polls_since_read = 0
+        self._thermal_refresh_every = THERMAL_MODE_REFRESH_POLLS
+        # Guards against stacking thermal reads: one WMI round trip can outlast a
+        # poll interval on slow firmware, and overlapping reads are exactly the
+        # helper contention the privileged path cannot tolerate.
+        self._thermal_read_in_flight = False
+        # The last charge configuration the firmware/report actually showed. Used
+        # to put the buttons back when a write fails, instead of leaving the
+        # clicked (but never stored) mode looking active.
+        self._confirmed_charge: ChargeConfig | None = None
+        # Whether the charge controls can be changed at all (elevated, or an
+        # installed helper will perform the write). Set by _apply_capabilities.
+        self._charge_can_change = True
+        # Lazily detected: is the privileged helper installed? Cached because the
+        # answer cannot change while this process runs and the probe shells out.
+        self._helper_installed: bool | None = None
         # Capability notes already logged. _apply_capabilities runs on every
         # status refresh, so without this the same hardware facts were re-printed
         # every few seconds and buried everything else in the log.
         self._logged_capability_notes: list[str] = []
-        # True once the firmware has confirmed it has no ThermalManagement
-        # attribute. Keeps the "not available" explanation from being overwritten
-        # by a profile description loaded out of settings.
 
         # G-Helper's palette. Read once at construction: the window is not
         # designed to flip theme live, and re-styling every widget on the fly is
@@ -190,10 +218,11 @@ class HelperWindow:
             anchor="w",
         ).pack(fill="x")
 
-        # Elevation state, stated plainly. The packaged executable asks for
-        # administrator rights in its manifest, so this should always read
-        # "administrator"; seeing "standard user" means something went wrong and
-        # BIOS writes will be refused.
+        # Elevation state, stated plainly -- including which code path will carry
+        # a write. The packaged executable asks for administrator rights in its
+        # manifest, so this normally reads "administrator". A source install is
+        # not elevated, but an installed privileged helper still performs the
+        # writes; claiming they "will be refused" in that case was simply false.
         self._privilege_label = tk.Label(
             outer,
             text="",
@@ -375,6 +404,14 @@ class HelperWindow:
         hint that administrator rights are the whole problem.
         """
         ttk = self.ttk
+        # When the helper is installed, writes never need this process to be
+        # elevated, so the banner's premise ("rights are required ... refusing
+        # access as it is") is false even though the direct probe reports
+        # access_denied. Offering elevation would teach the user to ignore it.
+        # Check elevation first so an already-raised process does not pay for the
+        # helper probe.
+        if self._elevated_state() is not True and self._helper_state():
+            return
         control = self.service.control
         # The control object is normally a CompositeControlBackend that picks the
         # first backend able to work. The capability that matters
@@ -460,27 +497,32 @@ class HelperWindow:
         return "System"
 
     def _update_privilege_label(self) -> None:
-        """Show whether this process is running with administrator rights.
+        """Show elevation state **and which path a write will take**.
 
         The packaged executable requests elevation in its manifest, so a normal
-        launch is already elevated and this reads "administrator". It is shown
-        rather than assumed: an unelevated process cannot write the thermal mode
-        or a BIOS attribute, and the user deserves to know which they are looking
-        at before a button does nothing.
+        launch is already elevated and this reads "administrator". A source
+        install is not elevated, but writes are not necessarily refused: when the
+        privileged helper is installed, charge and thermal writes are delegated to
+        it and succeed without a UAC prompt. Saying "will be refused" in that
+        configuration contradicted a thermal read that had just worked through the
+        helper (review finding 3.4), so the label now names the path instead of
+        guessing from the elevation bit alone.
         """
-        try:
-            from ..elevate import is_elevated
-
-            elevated = is_elevated()
-        except Exception:  # noqa: BLE001
-            elevated = None
+        elevated = self._elevated_state()
         if elevated is True:
-            text = "administrator: yes (settings can be changed)"
+            text = "administrator: yes (settings are written directly)"
             colour = "#3c763d"
+        elif self._helper_state():
+            text = (
+                "administrator: no -- changes will be made through the installed "
+                "privileged helper (no UAC prompt)."
+            )
+            colour = "#8a6d3b"
         elif elevated is False:
             text = (
                 "administrator: NO -- BIOS and thermal writes will be refused. "
-                "Restart the app and accept the prompt."
+                "Restart the app and accept the prompt, or install the privileged "
+                "helper with 'xps-helper helper --install'."
             )
             colour = "#a94442"
         else:
@@ -490,6 +532,35 @@ class HelperWindow:
             self._privilege_label.configure(text=text, fg=colour)
         except Exception:  # noqa: BLE001
             pass
+
+    def _elevated_state(self) -> bool | None:
+        """Whether this process is elevated; ``None`` when that cannot be checked."""
+        try:
+            from ..elevate import is_elevated
+
+            return bool(is_elevated())
+        except Exception:  # noqa: BLE001 - never let a probe break the window
+            return None
+
+    def _helper_state(self) -> bool:
+        """Whether the privileged helper is installed. Detected once, then cached.
+
+        ``privileged.is_installed`` shells out to ``schtasks``; that is cheap
+        compared with a firmware probe, but it is still unnecessary to repeat on
+        every status refresh, and the answer cannot change while this process
+        runs.
+        """
+        cached = getattr(self, "_helper_installed", None)
+        if cached is not None:
+            return cached
+        try:
+            from .. import privileged as priv
+
+            installed = bool(priv.is_installed())
+        except Exception:  # noqa: BLE001 - unknown means "do not promise anything"
+            installed = False
+        self._helper_installed = installed
+        return installed
 
     def _wire_tray(self, use_tray: bool) -> None:
         self.tray = None
@@ -535,11 +606,38 @@ class HelperWindow:
         # ThermalManagement BIOS attribute, which many models (including this
         # XPS 13 7390) do not expose. supports_thermal is deliberately ignored
         # now that there is no group to enable or disable.
-        if caps.supports_charge is False:
+        #
+        # Charge enablement must account for the privileged helper. The capability
+        # probe runs in *this* process; unelevated, the firmware refuses it and it
+        # reports supports_charge=False. But an installed helper performs the write
+        # as a privileged child, so that verdict is about this process's access,
+        # not about what the user can change. Disabling the controls there was
+        # review finding 3.4: the window showed "will be refused" for writes that
+        # succeed. A helper-routed or elevated write is trusted; an absent attribute
+        # is still reported honestly when there is no such route.
+        # A privileged process is the trustworthy case, so check that first: the
+        # helper probe shells out to ``schtasks`` and is pointless when elevated.
+        elevated = self._elevated_state()
+        helper_path = elevated is not True and self._helper_state()
+        if caps.supports_charge is False and not helper_path:
+            self._charge_can_change = False
             self._disable_group(self._charge_buttons)
             self._apply_charge_button.configure(state="disabled")
         elif caps.charge_modes:
+            self._charge_can_change = True
             self._enable_only(self._charge_buttons, caps.charge_modes)
+        elif helper_path:
+            # The probe could not see the charge attribute, but the helper will do
+            # the write elevated. Keep every mode selectable rather than inventing
+            # a restriction from an unprivileged probe.
+            self._charge_can_change = True
+            for button in self._charge_buttons.values():
+                try:
+                    button.set_enabled(True)
+                except Exception:  # noqa: BLE001
+                    pass
+        # Otherwise supports_charge is None (unknown): fail open and leave the
+        # buttons as they are, exactly as before.
 
         # Log the capability notes once, not on every refresh.
         #
@@ -595,21 +693,33 @@ class HelperWindow:
 
     # -- selection handlers ------------------------------------------------
     def _select_and_apply_thermal(self, name: str) -> None:
-        """Mark a thermal mode and apply it. This is what a button click does."""
+        """Apply a thermal mode from a button click.
+
+        Deliberately does **not** mark the clicked button. The accent fill is the
+        only state indicator, so marking here would show a mode as active before
+        the firmware had even been asked -- and leave it showing after a failed
+        write. Selection is applied only from the firmware's own report in
+        :meth:`_apply_thermal_result`; on failure the buttons are re-read.
+        """
         self._thermal_var.set(name)
-        self._mark_selected(self._thermal_buttons, name)
         self._on_thermal_mode_selected(name)
 
     def _disable_thermal_group(self) -> None:
+        """Disable every thermal mode button.
+
+        ``ModeButton`` is a ``tk.Canvas``, which has no ``state`` option: the old
+        ``configure(state="disabled")`` raised (and was swallowed) so the group
+        never actually disabled. Use the widget's own API.
+        """
         for button in self._thermal_buttons.values():
             try:
-                button.configure(state="disabled")
+                button.set_enabled(False)
             except Exception:  # noqa: BLE001
                 pass
 
     # -- thermal mode (Dell ACPI-WMI) -------------------------------------
     def _on_thermal_mode_selected(self, target: str | None = None) -> None:
-        """Apply a thermal mode, reverting the button if it is refused.
+        """Apply a thermal mode, reverting the display if it is refused.
 
         ``target`` is passed explicitly rather than read from ``_thermal_var``:
         the variable is a leftover from when these were radio buttons, and
@@ -622,14 +732,30 @@ class HelperWindow:
 
         def done(result, error) -> None:
             if error is not None:
-                self._set_thermal_hint(f"Could not set {target}: {error}")
+                self._set_thermal_hint(f"{target} was not changed: {error}")
+                # Re-read the firmware rather than guessing: the write may have
+                # been refused or may have landed and failed verification, and
+                # only the firmware's report can say which mode is really active.
                 self._refresh_thermal()
                 return
             self._apply_thermal_result(result)
+            name = getattr(result, "current_mode_name", None) or target
+            # A successful write means the mode read back, not that the firmware
+            # acted on it: say "stored and read back", matching the CLI, and keep
+            # the effect unclaimed.
+            self._set_message(
+                f"Thermal mode stored and read back: {name} "
+                "(effect unconfirmed on this hardware).",
+                severity="ok",
+            )
 
-        # If the worker slot is busy the write never starts, so put the button
-        # back rather than leaving it showing a mode that was not applied.
-        if not self._run_async(lambda: self.service.set_thermal_mode(target), done):
+        # If the worker slot is busy the write never starts, so say so and show
+        # the true state instead of leaving "Applying ..." on screen.
+        started = self._run_async(lambda: self.service.set_thermal_mode(target), done)
+        if not started:
+            self._set_thermal_hint(
+                "Still finishing the previous request; the thermal mode was not changed."
+            )
             self._refresh_thermal()
 
     def _apply_thermal_result(self, result) -> None:
@@ -651,11 +777,15 @@ class HelperWindow:
             self._set_thermal_detail(current, result.supported_modes)
 
     def _set_thermal_detail(self, current: str | None, supported) -> None:
-        """Describe the active mode: what it does and what it costs in watts.
+        """Describe the active mode, using thermal.py's own wording.
 
-        The wattages are reported figures, not measurements -- the firmware
-        exposes no power value -- so the text says so rather than implying the
-        number was read from this machine.
+        The detail strings come from :data:`thermal.THERMAL_MODE_DETAILS`; this
+        method only arranges them so the honest wording lives in one place. They
+        deliberately contain no wattage and no performance claim: the firmware
+        exposes no power figure, and a paired benchmark on the target hardware
+        found no measurable throughput effect (see
+        :data:`thermal.THERMAL_MODE_CAVEAT`). A read-back proves the mode index was
+        *stored*, which is all the text should claim.
         """
         from .. import thermal as thermal_mod
 
@@ -666,33 +796,80 @@ class HelperWindow:
         if not detail:
             self._set_thermal_hint("Available: " + ", ".join(supported) + ".")
             return
-        self._set_thermal_hint(
-            f"{current} -- {detail['power']}. Fans: {detail['fans']}. "
-            f"{detail['effect']}"
-        )
+        parts = [detail[key] for key in ("power", "fans", "effect") if detail.get(key)]
+        self._set_thermal_hint(f"{current}: " + " ".join(parts))
 
     def _refresh_thermal(self) -> None:
-        """Read the thermal mode without blocking the UI thread."""
+        """Read the thermal mode without blocking the UI thread.
+
+        Guarded so periodic re-reads cannot stack: a WMI read can take several
+        seconds, and two overlapping reads through the privileged helper are the
+        contention case the helper cannot serve. The flag is released in a
+        ``finally`` so one failed read cannot stop every later refresh.
+        """
+        if getattr(self, "_closing", False):
+            return
+        if getattr(self, "_thermal_read_in_flight", False):
+            log.debug("skipping a thermal re-read; one is already in flight")
+            return
+        self._thermal_read_in_flight = True
+
         def done(result, error) -> None:
-            if error is not None:
-                self._set_thermal_hint(f"Thermal mode unavailable: {error}")
-                self._disable_thermal_group()
-                return
-            self._apply_thermal_result(result)
+            try:
+                if error is not None:
+                    self._set_thermal_hint(f"Thermal mode unavailable: {error}")
+                    self._disable_thermal_group()
+                    return
+                self._apply_thermal_result(result)
+            finally:
+                self._thermal_read_in_flight = False
 
         self._run_read(self.service.read_thermal_mode, done)
 
+    def _maybe_refresh_thermal(self) -> None:
+        """Read the thermal mode on first use, then once every N status polls.
+
+        The mode is changed by this window *and* by Dell's own software, so a
+        one-shot read left the wrong button highlighted for the rest of the
+        session (review finding 3.5). The read is a multi-second WMI round trip,
+        hence a counter rather than a read on every poll. ``_thermal_refresh_every``
+        of 0 disables re-reading; tests use that and can also exercise the counter
+        directly.
+        """
+        every = getattr(self, "_thermal_refresh_every", 0)
+        polls = getattr(self, "_thermal_polls_since_read", 0) + 1
+        if not getattr(self, "_thermal_read_done", False) or (every and polls >= every):
+            self._thermal_polls_since_read = 0
+            self._thermal_read_done = True
+            self._refresh_thermal()
+        else:
+            self._thermal_polls_since_read = polls
+
     # -- state sync -------------------------------------------------------
+    def _show_charge_config(self, config: ChargeConfig) -> None:
+        """Render a charge configuration as the selected state.
+
+        One place for "this is what the firmware reports", used by the first
+        settings sync, every status poll, and a successful write. Keeping it
+        together means the buttons cannot disagree with the hint or the
+        thresholds after one of those paths runs.
+        """
+        self._charge_var.set(config.mode.value)
+        self._mark_selected(self._charge_buttons, config.mode)
+        if config.start is not None:
+            self._charge_start_var.set(str(config.start))
+        if config.stop is not None:
+            self._charge_stop_var.set(str(config.stop))
+        self._update_hints()
+        self._update_threshold_state()
+
     def _sync_from_service(self) -> None:
         settings = self.service.settings
         charge = settings.as_charge_config()
         if charge is not None:
-            self._charge_var.set(charge.mode.value)
-            self._mark_selected(self._charge_buttons, charge.mode)
-            if charge.start is not None:
-                self._charge_start_var.set(str(charge.start))
-            if charge.stop is not None:
-                self._charge_stop_var.set(str(charge.stop))
+            self._confirmed_charge = charge
+            self._show_charge_config(charge)
+            return
         self._update_hints()
         self._update_threshold_state()
 
@@ -708,13 +885,21 @@ class HelperWindow:
         spinboxes and their labels on screen for every other mode. The values are
         meaningless unless Custom is in play, so they are removed from the layout
         instead of being greyed out.
+
+        The controls are enabled only while a write has a route (elevation or the
+        privileged helper). ``_apply_capabilities`` used to disable the Apply
+        button and this method immediately re-enabled it for Custom, which made
+        the capability state depend on click order.
         """
         mode = ChargeMode.from_token(self._charge_var.get())
         wants_thresholds = bool(mode is not None and mode.needs_thresholds)
+        writable = bool(getattr(self, "_charge_can_change", True))
 
         for widget in (self._start_spin, self._stop_spin):
             try:
-                widget.configure(state="normal" if wants_thresholds else "disabled")
+                widget.configure(
+                    state="normal" if (wants_thresholds and writable) else "disabled"
+                )
             except Exception:  # noqa: BLE001
                 pass
 
@@ -733,7 +918,7 @@ class HelperWindow:
             pass
 
         self._apply_charge_button.configure(
-            state="normal" if wants_thresholds else "disabled"
+            state="normal" if (wants_thresholds and writable) else "disabled"
         )
 
     def _apply_status(self, status: SystemStatus) -> None:
@@ -746,32 +931,26 @@ class HelperWindow:
             self._active_profile = profile
         charge = status.charge
         if charge is not None:
-            self._charge_var.set(charge.mode.value)
-            self._mark_selected(self._charge_buttons, charge.mode)
-            if charge.start is not None:
-                self._charge_start_var.set(str(charge.start))
-            if charge.stop is not None:
-                self._charge_stop_var.set(str(charge.stop))
-
-        self._update_hints()
-        self._update_threshold_state()
+            self._confirmed_charge = charge
+            self._show_charge_config(charge)
+        else:
+            self._update_hints()
+            self._update_threshold_state()
         if self.tray is not None:
             self.tray.update_profile(profile)
 
         for warning in status.warnings:
             self._set_message(warning, severity="warn")
 
-        # The thermal read is started here, not in __init__. Every async job goes
-        # through _run_async, which refuses to start while _busy is set, so
+        # The thermal read is started here, not in __init__. Every async write
+        # goes through _run_async, which refuses to start while _busy is set, so
         # calling it right after _refresh_async() silently dropped it -- the mode
         # buttons then never showed which mode was active. Chaining it off the
         # first completed refresh means the slot is free.
         #
-        # Once only: a thermal read is a WMI round trip costing several seconds,
-        # and the mode only changes when this window or Dell's own app changes it.
-        if not self._thermal_read_done:
-            self._thermal_read_done = True
-            self._refresh_thermal()
+        # Re-read periodically: the mode can be changed in Dell Power Manager too,
+        # so a one-shot read left the wrong button highlighted forever.
+        self._maybe_refresh_thermal()
 
     def _set_message(self, text: str, *, severity: str = "info") -> None:
         colours = {"info": "#333333", "warn": "#8a6d3b", "error": "#a94442", "ok": "#3c763d"}
@@ -788,6 +967,7 @@ class HelperWindow:
         on_done: Callable[[object, Exception | None], None],
         *,
         background_poll: bool = False,
+        on_abandoned: Callable[[], None] | None = None,
     ) -> bool:
         """Run ``work`` off the UI thread, then deliver the result on it.
 
@@ -806,16 +986,30 @@ class HelperWindow:
 
         So a poll yields to whatever else is running and simply waits for its next
         tick; a user action is never refused by a poll.
+
+        ``on_abandoned`` is called when the work is *not* started, or when its
+        result can never be delivered (the window is going away). Callers that
+        keep their own in-flight flag -- :meth:`_refresh_async` does -- need this
+        so a dropped job cannot leave that flag set forever.
         """
+        def abandoned() -> None:
+            if on_abandoned is not None:
+                try:
+                    on_abandoned()
+                except Exception:  # noqa: BLE001 - cleanup must not mask the cause
+                    log.debug("abandon-cleanup callback failed", exc_info=True)
+
         if self._busy:
             if background_poll:
                 log.debug("skipping a background poll; the worker slot is in use")
+                abandoned()
                 return False
             # A user action. Tell them, and do not pretend it started.
             self._set_message(
                 "Still finishing the previous request; try again in a moment.",
                 severity="warn",
             )
+            abandoned()
             return False
         self._busy = True
 
@@ -833,6 +1027,7 @@ class HelperWindow:
                 # wedged forever, silently refusing every later request with
                 # "Still working on the previous request...".
                 self._busy = False
+                abandoned()
                 log.warning("could not deliver result to the UI thread: %s", exc)
 
         threading.Thread(target=runner, name="xps-helper-work", daemon=True).start()
@@ -888,15 +1083,30 @@ class HelperWindow:
         def work():
             return self.service.status(refresh_caps=first_probe)
 
-        def done(result, error) -> None:
+        def abandon() -> None:
+            # The poll was dropped (worker slot busy) or its result can never be
+            # delivered. Releasing the flag here is essential: it used to stay set
+            # forever, so every later refresh saw "already in flight", re-scheduled
+            # itself and never polled -- the status panel froze on stale values
+            # for the rest of the session (review finding 3.2).
             self._refresh_in_flight = False
-            if error is None and isinstance(result, SystemStatus):
-                self._apply_status(result)
-            elif error is not None:
-                self._set_message(f"Could not read status: {error}", severity="error")
             self._schedule_refresh()
 
-        self._run_async(work, done, background_poll=True)
+        def done(result, error) -> None:
+            try:
+                if error is None and isinstance(result, SystemStatus):
+                    self._apply_status(result)
+                elif error is not None:
+                    self._set_message(f"Could not read status: {error}", severity="error")
+            finally:
+                # Whatever _apply_status did, the slot must be released and the
+                # next tick scheduled -- a raising handler must not stop refresh.
+                self._refresh_in_flight = False
+                self._schedule_refresh()
+
+        self._run_async(
+            work, done, background_poll=True, on_abandoned=abandon
+        )
 
     def _schedule_refresh(self) -> None:
         if self._closing:
@@ -930,7 +1140,13 @@ class HelperWindow:
             if error is not None:
                 self._set_message(f"Could not set {target.label}: {error}", severity="error")
                 return
-            self._set_message(f"Applied thermal profile: {target.label}.", severity="ok")
+            # set_profile reads the value back before returning, so this proves it
+            # was stored -- not that the firmware acted on it. Use the CLI's
+            # wording instead of "Applied", which would overclaim.
+            self._set_message(
+                f"Thermal profile set to {target.label} and read back from the firmware.",
+                severity="ok",
+            )
 
         self._run_async(lambda: self.service.set_profile(target), done)
 
@@ -945,19 +1161,31 @@ class HelperWindow:
         strings and the tray passes enums. There used to be two definitions of
         this method, one per caller, and the later one silently won -- so the
         buttons raised ``'str' object has no attribute 'value'``.
+
+        A mode that needs thresholds (Custom) only reveals the threshold fields
+        here; Apply is a separate click, so marking it selected is honest. Any
+        other mode is applied immediately, and is marked selected only after the
+        write succeeds -- the old code marked the click before trying, so a
+        refused write left the window showing a setting that was never stored.
         """
         try:
             target = mode if isinstance(mode, ChargeMode) else ChargeMode(str(mode))
         except ValueError:
             return
+        if target.needs_thresholds:
+            self._charge_var.set(target.value)
+            self._mark_selected(self._charge_buttons, target)
+            self._on_charge_mode_changed()
+            return
+        # Track what is being attempted, but do NOT touch the accent fill: that
+        # is the state indicator and may only show a mode the firmware has
+        # actually stored. Reverted by _restore_charge_state if the write fails.
         self._charge_var.set(target.value)
-        self._mark_selected(self._charge_buttons, target)
-        self._on_charge_mode_changed()
-        if not target.needs_thresholds:
-            self._on_apply_charge()
+        self._on_apply_charge(target=target)
 
-    def _on_apply_charge(self) -> None:
-        mode = ChargeMode.from_token(self._charge_var.get())
+    def _on_apply_charge(self, target: ChargeMode | None = None) -> None:
+        """Apply (and verify) a charge mode, marking it only on success."""
+        mode = target or ChargeMode.from_token(self._charge_var.get())
         if mode is None:
             return
 
@@ -976,13 +1204,43 @@ class HelperWindow:
         def done(result, error) -> None:
             if error is not None:
                 self._report_error(error)
+                # Revert: the clicked mode was never stored, so it must not keep
+                # the accent fill. Ask/restore the state the firmware really has.
+                self._restore_charge_state()
                 return
-            self._set_message(f"Charge setting applied: {result.describe}.", severity="ok")
+            if isinstance(result, ChargeConfig):
+                self._confirmed_charge = result
+                self._show_charge_config(result)
+            description = result.describe if isinstance(result, ChargeConfig) else mode.label
+            # set_charge only ever returns after a read-back matched (in-process
+            # or by the privileged child), so "stored and read back" is all that
+            # is known -- it is not proof that the firmware acted on it.
+            self._set_message(
+                f"Charge setting stored and read back: {description}.", severity="ok"
+            )
             if self.tray is not None:
-                self.tray.notify(f"Charge: {result.describe}")
+                self.tray.notify(f"Charge: {description}")
             self._refresh_async()
 
-        self._run_async(work, done)
+        started = self._run_async(work, done)
+        if not started:
+            # The write never began (the worker slot was busy), so undo the click
+            # rather than leaving a mode selected that was never attempted.
+            # _run_async has already told the user why nothing happened.
+            self._restore_charge_state()
+
+    def _restore_charge_state(self) -> None:
+        """Put the charge controls back on the last confirmed firmware state.
+
+        Called when a write fails or never starts: the clicked mode must not stay
+        highlighted when the firmware never accepted it. If no state has been
+        confirmed yet, ask the backend rather than guessing.
+        """
+        confirmed = getattr(self, "_confirmed_charge", None)
+        if confirmed is not None:
+            self._show_charge_config(confirmed)
+            return
+        self._refresh_async()
 
     def _on_apply_saved(self) -> None:
         def work():

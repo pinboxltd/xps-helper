@@ -2,9 +2,11 @@
 """PyInstaller spec: one self-contained executable.
 
 Produces ``dist/xps-helper.exe`` -- a single file, no folder, no zip.
+The release workflow uploads exactly that path, so the name below is part of the
+release contract, not a cosmetic choice.
 
-    pip install pyinstaller
-    pyinstaller packaging/xpshelper.spec --noconfirm
+    pip install ".[gui,build]"     # PyInstaller is pinned in pyproject.toml
+    pyinstaller packaging/xpshelper_onefile.spec --noconfirm
 
 Why one file
 ------------

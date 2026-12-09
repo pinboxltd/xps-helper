@@ -8,16 +8,20 @@ Power Manager, no Command | Configure, no Command | Monitor.
 
 ```
 $ xps-helper status
-XPS Helper 0.2.0  --  XPS 13 7390 2-in-1
+XPS Helper 0.7.4  --  XPS 13 7390 2-in-1
 backends: control=wmi-bios, telemetry=wmi
 
-Thermal profile : Quiet  (CPU power capped)
+Thermal profile : (unavailable)
 Charge          : Custom: charge from 60% up to 80%
 Battery         : 76%, charging, health 91.3%
-Temperature     : CPU Package 47.5 C
-Profiles avail. : Optimized, Quiet, Cool, Ultra Performance
+Temperature     : (unavailable)
 Charge modes    : Standard, Express Charge, Primarily AC Use, Adaptive, Custom
 ```
+
+`Thermal profile` is unavailable on this model because its BIOS has no
+`ThermalManagement` attribute; the thermal mode lives behind a different interface
+and is set with `xps-helper thermal` (see below). `Temperature` is unavailable
+because no sensor source that populates zones is installed here.
 
 ---
 
@@ -71,17 +75,20 @@ project targets. What that run established:
   bare `Custom` token plus the two integer attributes `CustomChargeStart` and
   `CustomChargeStop` all return status 0. The app does it that way.
 - **`ThermalManagement` does not exist on this model.** Of the 92 enumeration
-  attributes, none is a thermal profile. Thermal-profile switching is therefore
-  **not available on an XPS 13 7390 2-in-1** — that is a firmware limitation, not
-  a bug in this app. `doctor` says so explicitly.
+  attributes, none is a thermal profile. Thermal-profile switching **through the
+  BIOS-attribute path** is therefore **not available on an XPS 13 7390 2-in-1** —
+  that is a firmware limitation, not a bug in this app, and `doctor` says so
+  explicitly. This model does have Dell's separate ACPI-WMI USTT thermal interface,
+  which the app uses instead (see the section below).
 - **Every write needs administrator rights**, even though reads do not. An
   unelevated process is refused with "Access denied" while the namespace itself
   is plainly present.
 - No temperature or fan sensors were available on the test machine: it has no
   Dell Command | Monitor, no `MSAcpi_ThermalZoneTemperature`, and no
-  LibreHardwareMonitor. Battery reporting worked; temperature did not.
+  LibreHardwareMonitor. The Intel DPTF class (`EsifDeviceInformation`) exists but
+  reports no zones on this unit. Battery reporting worked; temperature did not.
 
-**Off-hardware**, the suite is **325 automated tests** covering firmware token
+**Off-hardware**, the full test suite covers firmware token
 tables, Dell's threshold rules, WMI JSON interpretation, `PossibleValue`
 capability derivation, the `SetAttribute` status-code table (0=Success,
 2=Invalid, 3=Access Denied, 4=Not Supported), the Linux sysfs read/write path
@@ -217,11 +224,12 @@ is the *only* prompt. Everything afterwards runs through the registered task wit
 no UAC at all. There is no supported way to create a highest-privilege task
 silently; that is the point of the boundary.
 
-### Status — thermal modes work
+### Status — thermal modes are stored, effect unconfirmed
 
-Capability probing works and is read-only, and **setting a mode now works too**. The
-interface buffer's layout is no longer a guess: it was recovered from Dell's own IL
-and then confirmed against this machine's firmware byte for byte.
+Capability probing works and is read-only, and **setting a mode works**: the mode is
+written to firmware, read back, and survives 60 s idle and sleep/resume. The
+interface buffer's layout is not a guess — it was recovered from Dell's own IL and
+then confirmed against this machine's firmware byte for byte.
 
 ```powershell
 xps-helper thermal            # read the current mode
@@ -229,9 +237,10 @@ xps-helper thermal Quiet      # set it
 xps-helper thermal --json
 ```
 
-On an XPS 13 7390 2-in-1 this reports `Balanced, Cool, Quiet, Ultra`, and a write is
-confirmed by reading the value back out of firmware. It runs with **no UAC prompt**
-through the privileged helper.
+On an XPS 13 7390 2-in-1 this reports `Balanced, Cool, Quiet, Ultra`. A write is
+confirmed by reading the mode index back out of firmware; that read-back proves the
+index was **stored**, not that the firmware or fan controller **acted** on it. It
+runs with **no UAC prompt** through the privileged helper.
 
 The recovered frame is a 44-byte `DA_CALL_STANDARD_INTERFACE`: `Class = 17`,
 `Selector = 19`, `cbArg1` 0 for a read and 1 for a write, `cbArg2` the mode, and
@@ -239,6 +248,30 @@ The recovered frame is a 44-byte `DA_CALL_STANDARD_INTERFACE`: `Class = 17`,
 reply is decoded at offsets 20 (status), 24 (supported-mode bitmask), 28 (current
 mode) and 31 (fan failure). `ThermalTableModes` is a `[Flags]` enum —
 `Balanced = 1`, `Cool = 2`, `Quiet = 4`, `Ultra = 8`.
+
+Dell's `SetUsttInformation` also takes a `Nullable<AAC>` (Active Acoustic Control),
+but every caller in Dell's own installation passes null, and with null the request
+bytes are identical to ours. This tool sends no AAC byte — that is not a missing
+step.
+
+### Does changing the thermal mode do anything?
+
+On this XPS 13 7390 2-in-1, the honest answer is: **the mode is stored, but no CPU
+effect was measurable, and some possible effects cannot be measured here at all.**
+
+What was measured: a paired ABBA benchmark — each mode run back-to-back in both
+orders, all 8 logical CPUs, 9 pairs — found a mean Quiet-minus-Ultra throughput
+difference of **+0.23 %** (SD 3.85 %, 95 % CI **[-2.72 %, +3.19 %]**), with 4 of 9
+pairs favouring Quiet. That is indistinguishable from noise, and it excludes any
+tens-of-percent power-limit effect. Run-to-run variance on this machine is 16–46 %,
+so single benchmark runs prove nothing either way (an earlier single-threaded,
+6-second benchmark was too weak to support any conclusion).
+
+What was **not** measured: fan RPM, skin temperature and package power are all
+unreadable on this unit, so a fan-only or thermal effect would be invisible to this
+test. Dell's own UI says the modes adjust both **processor and cooling-fan speed**,
+and that Cool and Quiet may mean **reduced performance**. This tool can therefore
+say the mode was stored and read back; it cannot say the firmware acted on it.
 
 Dell Power Manager still works and remains a fine alternative; the difference is that
 XPS Helper now does it too, and does it in its own code rather than by driving Dell's
@@ -342,7 +375,7 @@ silently report "not elevated"), and when no helper is installed nothing changes
 
 | G-Helper concept | XPS Helper | Notes |
 |---|---|---|
-| Performance profiles | ⚠️ If the firmware exposes them | The app supports Optimized / Quiet / Cool / Ultra Performance, but **an XPS 13 7390 2-in-1 does not expose `ThermalManagement`**, so on that model the feature is unavailable and `doctor` says so. Other XPS models may expose it |
+| Thermal modes | ⚠️ Stored, effect unconfirmed | Dell's separate ACPI-WMI USTT interface sets and reads back Balanced / Cool / Quiet / Ultra on an XPS 13 7390 2-in-1. No CPU-throughput effect was measurable there, and Dell's `ThermalManagement` BIOS attribute does not exist on that model. See [Does changing the thermal mode do anything?](#does-changing-the-thermal-mode-do-anything) |
 | Battery charge limit | ✅ Standard / Express Charge / Primarily AC Use / Adaptive / Custom | Verified writing and reading back on real hardware. Custom takes a start/stop range, e.g. 60–80% |
 | Battery health & status | ✅ | Percent, AC state, health %, time remaining |
 | Temperature / fan monitoring | ✅ | CPU temp via LibreHardwareMonitor (open source) or ACPI. **Neither was present on the test machine**, so this path is untested against real sensors |
@@ -361,8 +394,9 @@ silently report "not elevated"), and when no helper is installed nothing changes
 - **Changing any setting needs administrator rights.** Use `--elevate`, or the
   GUI's *Restart as administrator* button.
 - **Manual fan control is not possible.** The fan is EC-controlled on an XPS 13.
-- **TDP cannot be set directly.** Quiet/Cool is the supported way to cap power,
-  where the firmware offers it.
+- **TDP cannot be set directly.** The thermal modes are the only power-related knob
+  this tool offers where the firmware exposes it; on the test unit they had no
+  measurable CPU-throughput effect, and no power-limit effect was observed.
 - **Undervolting is not offered.** Blocked by microcode on updated BIOSes.
 - **If your BIOS lacks the WMI-ACPI interface**, XPS Helper still monitors the
   machine but cannot change settings. `doctor` will say so explicitly rather than
@@ -461,8 +495,8 @@ xps-helper doctor
 # 2. Current state.
 xps-helper status
 
-# 3. Thermal mode (Dell ACPI-WMI) -- the performance setting that matters.
-xps-helper thermal            # read, and describe what each mode does
+# 3. Thermal mode (Dell ACPI-WMI) -- stored in firmware; measurable effect unconfirmed.
+xps-helper thermal            # read, and describe what is and is not known per mode
 xps-helper thermal Quiet      # set
 
 # 4. Cap charging at 80% to extend battery lifespan.
@@ -654,7 +688,7 @@ Logs: `%APPDATA%\xps-helper\xps-helper.log`, and stderr with `-v`.
 ## Development
 
 ```bash
-python -m pytest          # 325 tests, no hardware required
+python -m pytest          # the full test suite, no hardware required
 ```
 
 The suite runs against the mock backend, canned Dell output, and a faked sysfs
@@ -671,7 +705,7 @@ src/xpshelper/
   elevated_run.py   the entry point the elevated child runs (JSON request in,
                     stdout/stderr/exit-code files out)
   thermal.py        Dell's non-BIOS-attribute thermal interface (capability probe;
-                    writes gated until the buffer layout is confirmed)
+                    write frame recovered from Dell's IL and verified on this unit)
   cli.py            argparse front end
   backends/
     wmi_bios.py     Windows: native WMI-ACPI BIOS attributes  <- primary
