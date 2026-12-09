@@ -36,6 +36,59 @@ refusing when a shell is attached, refusing when a process cannot be inspected, 
 case-insensitive name comparison, and that a source run never touches the console.
 # Changelog
 
+## v0.9.2
+
+### The window is now actually small, like G-Helper
+
+v0.9.0 ported G-Helper's *design canvas* — 849 × 836 — which filled 82 % of a
+1019 px work area. That was the wrong number to copy. G-Helper's form is
+`AutoSize = GrowAndShrink` and it hides every panel the machine does not support
+(`panelGPU.Visible = gpuExists`, and so on), so its real window is only as tall as
+the sections that apply.
+
+The window is now **849 × 574** — 56 % of the work area height instead of 82 % —
+with four compact panels:
+
+| Panel | Height | Contents |
+|---|---|---|
+| Performance Mode | 208 | the four 188 × 120 mode cards, unchanged |
+| Charge Mode | 144 | five 149 × 64 buttons in one row |
+| Battery Charge Limit | 112 | 707 × 36 slider, 100 % button, Custom start stepper |
+| Footer | 88 | four 196 × 48 buttons plus the shared hint/status strip |
+
+### Everything else moved into an Extra window
+
+G-Helper's answer to "too many controls" is its separate `Extra` window, and this
+does the same: the startup checkboxes, **Doctor**, **Diagnose WMI**, **BIOS pwd**,
+**Check for updates**, the version label and the full privilege/helper state line
+now live in an **Extra…** window opened from the footer. It is one reusable window
+(bottom-right, same palette and panel language); reopening focuses it, closing
+hides it, and it hides with the main window. Nothing was removed — every handler and
+service call is the same.
+
+Errors and mode descriptions still appear without opening Extra: the footer's 20 px
+strip is the `_set_message` surface.
+
+### Custom thresholds in one row
+
+Dell's Custom mode needs a start and a stop value; G-Helper's battery row has one
+slider. The stop limit keeps the full 707 px slider (committing once on drag release,
+not per pixel), and the start limit is a compact `Start NN %` button beside the 100 %
+control that steps by 5 and wraps rather than breaking Dell's `stop − start ≥ 5`.
+Both go through the same verified write path, so selection still only moves after a
+successful read-back.
+
+### Docs
+
+`docs/ghelper-layout-spec.md` now records the compact stack and the Extra window, and
+explains why the designer canvas height was the wrong thing to copy.
+
+### Tests
+
+**822 passed**, 6 skipped. New coverage: the compact panel stack and rects, the four
+footer buttons, the Extra window geometry/contents/single-instance reuse, the start
+stepper's enablement and wrap rules, and the stop slider committing on release.
+
 ## v0.9.1
 
 ### The window now pops up at the bottom right, next to the tray

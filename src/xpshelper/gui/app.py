@@ -8,11 +8,15 @@ trade-off is a plainer look than a WinUI/Qt app, which is the right call here.
 
 Layout
 ------
-The window is a 1:1 port of G-Helper's ``SettingsForm`` (see
-``docs/ghelper-layout-spec.md``): 849x836 client area, 11px form padding, and a
-flush top-down stack of seven 827px-wide panels. The geometry constants and pure
-rect helpers live at module level so the structure is testable without a display
--- CI runs headless on ubuntu-latest.
+The window is a port of G-Helper's ``SettingsForm`` (see
+``docs/ghelper-layout-spec.md``) with its ``AutoSize = GrowAndShrink`` behaviour:
+only the sections that apply to this machine are laid out, so the client area is
+a compact 849x574 -- 11px form padding, and a flush top-down stack of four
+827px-wide panels. Everything G-Helper moves into its separate **Extra** form
+(startup toggles, diagnostics, version and privilege state) lives in a second
+849x520 Toplevel instead of stretching the main window. The geometry constants
+and pure rect helpers live at module level so the structure is testable without
+a display -- CI runs headless on ubuntu-latest.
 
 Threading rule
 --------------
@@ -54,13 +58,18 @@ WINDOW_TITLE = f"{C.APP_DISPLAY_NAME} {C.APP_VERSION}"
 # Layout geometry -- extracted from G-Helper's Settings.Designer.cs
 #
 # WinForms device-independent pixels map 1:1 to tkinter pixels at the default
-# scaling, so these are literal numbers from the spec, not roundings. See
-# docs/ghelper-layout-spec.md for the source of every value.
+# scaling, so these are literal numbers, not roundings. ``docs/ghelper-layout-spec.md``
+# records the G-Helper source measurements the port was built from; the compact
+# stack below is that layout with the machine-specific panels hidden, matching
+# ``AutoSize = GrowAndShrink``.
 # ---------------------------------------------------------------------------
 
-#: Client area of the window (G-Helper is 849 wide; height trimmed to content).
+#: Client area of the window. G-Helper's form has ``AutoSize = GrowAndShrink``
+#: and hides every panel that does not apply to the machine, so the real window
+#: is a compact box next to the tray. This is that compact height:
+#: 11 + 208 + 144 + 112 + 88 + 11 = 574. G-Helper is 849 wide, and so is this.
 CLIENT_WIDTH = 849
-CLIENT_HEIGHT = 836
+CLIENT_HEIGHT = 574
 
 #: Padding on every side of the client area.
 FORM_PADDING = 11
@@ -69,18 +78,17 @@ FORM_PADDING = 11
 PANEL_WIDTH = CLIENT_WIDTH - 2 * FORM_PADDING  # 827
 
 #: Top-down panel stack: (attribute name, height). The heights plus the two
-#: 11px paddings sum to :data:`CLIENT_HEIGHT` exactly.
+#: 11px paddings sum to :data:`CLIENT_HEIGHT` exactly. Only the sections that
+#: apply to this machine are in the main window; the startup toggles,
+#: diagnostics, version label and privilege line live in the Extra window, the
+#: way G-Helper moves everything that does not fit into its separate form.
 PANEL_STACK: tuple[tuple[str, int], ...] = (
     ("panelPerformance", 208),
-    ("panelCharge", 208),
-    ("panelBattery", 160),
-    # G-Helper's own panelStartup slot: the two startup checkboxes. The port
-    # omitted it, which silently deleted both user-facing toggles.
-    ("panelStartup", 50),
-    ("panelOptions", 50),
-    ("panelVersion", 50),
+    ("panelCharge", 144),
+    ("panelBattery", 112),
     ("panelFooter", 88),
 )
+
 
 @dataclass(frozen=True)
 class Rect:
@@ -106,15 +114,20 @@ HEADER_HEIGHT = 40
 HEADER_X = 20
 HEADER_Y = 20
 BATTERY_HEADER_HEIGHT = 44
-BATTERY_HEADER_Y = 15
+BATTERY_HEADER_Y = 12
 
-# Tables: 787 wide, one 128px row.
+# Tables: 787 wide. Performance keeps G-Helper's 128px single row; the charge
+# table shrinks to a 64px button row so its panel is 144 tall.
 TABLE_WIDTH = 787
-TABLE_HEIGHT = 128
 TABLE_X = 20
-TABLE_Y = 60
-PERFORMANCE_TABLE_RECT = Rect(TABLE_X, TABLE_Y, TABLE_WIDTH, TABLE_HEIGHT)
-CHARGE_TABLE_RECT = Rect(TABLE_X, TABLE_Y, TABLE_WIDTH, TABLE_HEIGHT)
+PERFORMANCE_TABLE_HEIGHT = 128
+PERFORMANCE_TABLE_Y = 60
+PERFORMANCE_TABLE_RECT = Rect(
+    TABLE_X, PERFORMANCE_TABLE_Y, TABLE_WIDTH, PERFORMANCE_TABLE_HEIGHT
+)
+CHARGE_TABLE_Y = 56
+CHARGE_TABLE_HEIGHT = 72
+CHARGE_TABLE_RECT = Rect(TABLE_X, CHARGE_TABLE_Y, TABLE_WIDTH, CHARGE_TABLE_HEIGHT)
 
 # Buttons inside the tables.
 PERFORMANCE_COLUMNS = 4
@@ -123,54 +136,73 @@ PERFORMANCE_BUTTON_HEIGHT = 120
 
 CHARGE_COLUMNS = 5
 CHARGE_BUTTON_WIDTH = 149
-CHARGE_BUTTON_HEIGHT = 120
+CHARGE_BUTTON_HEIGHT = 64
 
-# Panel 3 -- battery charge limit.
-BATTERY_HEADER_RECT = Rect(HEADER_X, BATTERY_HEADER_Y, HEADER_WIDTH, BATTERY_HEADER_HEIGHT)
-BATTERY_STOP_SLIDER_RECT = Rect(20, 60, 707, 40)
-BATTERY_FULL_BUTTON_RECT = Rect(728, 62, 73, 36)
-BATTERY_START_SLIDER_RECT = Rect(20, 104, 707, 40)
-#: The custom-threshold apply action. G-Helper's battery panel has one slider and
-#: applies on release; Dell's Custom mode needs two numbers, so the second row
-#: gets a small Apply button in the free slot next to the start slider.
-BATTERY_APPLY_BUTTON_RECT = Rect(728, 104, 73, 36)
+# Panel 3 -- battery charge limit. G-Helper's battery panel is one slider plus
+# the "100 %" button; Dell's Custom mode also needs a start threshold, so that
+# gets a compact extra control on the same row band (see
+# BATTERY_START_BUTTON_RECT).
+BATTERY_HEADER_RECT = Rect(
+    HEADER_X, BATTERY_HEADER_Y, HEADER_WIDTH, BATTERY_HEADER_HEIGHT
+)
+BATTERY_STOP_SLIDER_RECT = Rect(20, 56, 707, 36)
+BATTERY_FULL_BUTTON_RECT = Rect(728, 58, 73, 32)
+#: The Custom start-threshold stepper. The 80px slot at x = 728 in the slider
+#: row is already the "100 %" button (G-Helper's ``buttonBatteryFull``), so the
+#: start control uses the 20px strip directly underneath it, inside the 112px
+#: battery panel. It is a 73x18 action button that raises the start value by
+#: :data:`CHARGE_START_STEP`; it is enabled only in Custom mode.
+BATTERY_START_BUTTON_RECT = Rect(728, 92, 73, 18)
+#: How much one click of the compact start-threshold control adds.
+CHARGE_START_STEP = 5
 
-# Panel 4 -- startup toggles (G-Helper's panelStartup).
-#: G-Helper's ``checkStartup``: 216x50, docked left at the 20px panel padding.
-STARTUP_CHECKBOX_RECT = Rect(20, 0, 216, 50)
-#: The second toggle sits beside it in the same row.
-STARTUP_REAPPLY_RECT = Rect(250, 0, 240, 50)
-
-# Panel 5 -- privilege/helper line plus the message surface.
-OPTIONS_PRIVILEGE_RECT = Rect(20, 0, 787, 26)
-OPTIONS_MESSAGE_RECT = Rect(20, 26, 787, 24)
-
-# Panel 6 -- version row. G-Helper docks its small 163x40 buttons on the right
-# of this row; this port needs four actions, so they are 140x40 and right-docked
-# at the same inner positions (215, 359, 503, 647). The label shrinks to 195x40
-# so the first button starts where the label ends.
-VERSION_LABEL_RECT = Rect(20, 5, 195, 40)
-VERSION_BUTTON_WIDTH = 140
-VERSION_BUTTON_HEIGHT = 40
-VERSION_BUTTON_Y = 5
-#: Panel-local x of each right-docked version-row button, per G-Helper's row.
-VERSION_BUTTON_XS: tuple[int, ...] = (215, 359, 503, 647)
-
-# Panel 7 -- footer table.
+# Footer table: four equal 196x48 buttons (4 x 196 = 784 of the 787px table, the
+# three remaining pixels are the separators), and the 20px hint/status strip.
 FOOTER_TABLE_RECT = Rect(20, 10, 787, 58)
-FOOTER_COLUMNS = 3
+FOOTER_COLUMNS = 4
+FOOTER_BUTTON_WIDTH = 196
 FOOTER_BUTTON_HEIGHT = 48
-#: The hint line lives in the footer's otherwise-empty 20px bottom padding.
+FOOTER_BUTTON_Y = 15
+#: The hint/status line lives in the footer's otherwise-empty 20px bottom pad.
+#: It is also the ``_set_message`` surface, so errors stay visible on the main
+#: window without opening Extra.
 FOOTER_HINT_RECT = Rect(20, 68, 787, 20)
 
+# ---------------------------------------------------------------------------
+# Extra window geometry -- G-Helper's separate form for everything that does not
+# fit on the compact main window. Same width, same panel/header language.
+# ---------------------------------------------------------------------------
+EXTRA_CLIENT_WIDTH = CLIENT_WIDTH
+#: 11 + 168 + 168 + 162 + 11 = 520.
+EXTRA_CLIENT_HEIGHT = 520
+EXTRA_PANEL_STACK: tuple[tuple[str, int], ...] = (
+    ("panelExtraStartup", 168),
+    ("panelExtraDiagnostics", 168),
+    ("panelExtraAbout", 162),
+)
+EXTRA_HEADER_RECT = Rect(20, 20, 787, 40)
+#: G-Helper's ``checkStartup`` geometry, reused in the Extra form.
+EXTRA_STARTUP_CHECKBOX_RECT = Rect(20, 76, 216, 50)
+EXTRA_REAPPLY_RECT = Rect(250, 76, 240, 50)
+EXTRA_TOOL_BUTTON_WIDTH = 180
+EXTRA_TOOL_BUTTON_HEIGHT = 40
+EXTRA_TOOL_BUTTON_Y = 76
+#: Four equal tool buttons across the 787px inner width, 22px apart.
+EXTRA_TOOL_BUTTON_XS: tuple[int, ...] = (20, 222, 424, 626)
+EXTRA_VERSION_RECT = Rect(20, 20, 195, 40)
+EXTRA_PRIVILEGE_RECT = Rect(20, 72, 787, 60)
+EXTRA_WINDOW_TITLE = f"{C.APP_DISPLAY_NAME} — Extra"
+
 #: How much taller the window becomes when the elevation banner is required.
-#: The spec's 849x836 client area has no spare row for it, and the banner is a
+#: The compact 849x574 client area has no spare row for it, and the banner is a
 #: conditionally-shown safety affordance -- so it extends the window instead of
 #: silently clipping.
 ELEVATION_BANNER_HEIGHT = 76
 
 PERFORMANCE_HEADER_RECT = Rect(HEADER_X, HEADER_Y, HEADER_WIDTH, HEADER_HEIGHT)
-CHARGE_HEADER_RECT = Rect(HEADER_X, HEADER_Y, HEADER_WIDTH, HEADER_HEIGHT)
+#: The charge panel's header is 16px down instead of G-Helper's 20, because the
+#: charge rows above it shrink from the design-time 208 to the compact 144.
+CHARGE_HEADER_RECT = Rect(HEADER_X, 16, HEADER_WIDTH, HEADER_HEIGHT)
 
 
 def column_widths(total: int, columns: int) -> tuple[int, ...]:
@@ -234,14 +266,26 @@ def docked_column_rects(
     return tuple(rects)
 
 
-def panel_origins() -> tuple[tuple[str, Rect], ...]:
-    """Absolute panel rectangles, stacked top-down inside the form padding."""
+def stacked_panel_origins(
+    stack: tuple[tuple[str, int], ...],
+) -> tuple[tuple[str, Rect], ...]:
+    """Absolute panel rectangles for a top-down stack inside the form padding."""
     result: list[tuple[str, Rect]] = []
     y = FORM_PADDING
-    for name, height in PANEL_STACK:
+    for name, height in stack:
         result.append((name, Rect(FORM_PADDING, y, PANEL_WIDTH, height)))
         y += height
     return tuple(result)
+
+
+def panel_origins() -> tuple[tuple[str, Rect], ...]:
+    """Absolute rectangles of the compact main-window panels."""
+    return stacked_panel_origins(PANEL_STACK)
+
+
+def extra_panel_origins() -> tuple[tuple[str, Rect], ...]:
+    """Absolute rectangles of the Extra window's panels."""
+    return stacked_panel_origins(EXTRA_PANEL_STACK)
 
 
 def performance_button_rects() -> tuple[Rect, ...]:
@@ -263,28 +307,37 @@ def charge_button_rects() -> tuple[Rect, ...]:
 
 
 def footer_button_rects() -> tuple[Rect, ...]:
-    return docked_column_rects(Rect(20, 10, 787, 58), FOOTER_COLUMNS)
+    """Rects for the four footer buttons: 4 x 196x48 plus 1px separators.
 
-
-def version_button_rects() -> tuple[Rect, ...]:
-    """Rects for the four right-docked version-row actions.
-
-    G-Helper's ``panelVersion`` docks up to three 163x40 buttons on the right of
-    the row; this port needs four, so they are 140x40 at the same inner
-    positions, in the spec's order: Doctor, Diagnose, BIOS pwd, Updates.
+    4 x 196 = 784 of the table's 787px, so the three spacers are one pixel each
+    and the row is exactly the "4 equal buttons 196x48" the compact layout
+    specifies (as opposed to the old 3-column row of 254x48 buttons).
     """
+    table = FOOTER_TABLE_RECT
+    span = FOOTER_COLUMNS * FOOTER_BUTTON_WIDTH
+    gap = (table.width - span) // (FOOTER_COLUMNS - 1)
     return tuple(
-        Rect(x, VERSION_BUTTON_Y, VERSION_BUTTON_WIDTH, VERSION_BUTTON_HEIGHT)
-        for x in VERSION_BUTTON_XS
+        Rect(
+            table.x + index * (FOOTER_BUTTON_WIDTH + gap),
+            FOOTER_BUTTON_Y,
+            FOOTER_BUTTON_WIDTH,
+            FOOTER_BUTTON_HEIGHT,
+        )
+        for index in range(FOOTER_COLUMNS)
     )
 
 
-#: Materialised once: the row order is fixed and the build/tests share it.
-VERSION_BUTTON_RECTS: tuple[Rect, ...] = version_button_rects()
+def extra_tool_button_rects() -> tuple[Rect, ...]:
+    """Rects for the extra window's Doctor/Diagnose/BIOS/Updates buttons."""
+    return tuple(
+        Rect(x, EXTRA_TOOL_BUTTON_Y, EXTRA_TOOL_BUTTON_WIDTH,
+             EXTRA_TOOL_BUTTON_HEIGHT)
+        for x in EXTRA_TOOL_BUTTON_XS
+    )
 
 
 def configure_window(root, *, palette) -> None:
-    """Apply the G-Helper window geometry and surface colour to a Tk root.
+    """Apply the compact window geometry and surface colour to a Tk root.
 
     Split out so the exact numbers can be asserted in a display-free test.
     """
@@ -293,6 +346,20 @@ def configure_window(root, *, palette) -> None:
     root.resizable(False, False)
     root.minsize(CLIENT_WIDTH, CLIENT_HEIGHT)
     root.configure(bg=palette.form_back)
+
+
+def configure_extra_window(toplevel, *, palette) -> None:
+    """Apply the Extra window's geometry and surface colour to a Toplevel.
+
+    Same width as the main window, same placement rule (bottom-right, next to
+    the tray) and the same dark palette, so the second form looks like a peer.
+    """
+    toplevel.title(EXTRA_WINDOW_TITLE)
+    toplevel.geometry(
+        window_geometry(EXTRA_CLIENT_WIDTH, EXTRA_CLIENT_HEIGHT, toplevel)
+    )
+    toplevel.resizable(False, False)
+    toplevel.configure(bg=palette.form_back)
 
 
 # ---------------------------------------------------------------------------
@@ -630,6 +697,13 @@ class HelperWindow:
         # periodic status poll does not stomp a thermal hint with the same text.
         self._last_charge_hint: str | None = None
         self._active_profile: ThermalProfile | None = None
+        # Custom start threshold shown/committed by the compact stepper. Kept as
+        # state because the control is a one-button stepper, not a slider with a
+        # value of its own.
+        self._start_value: int = C.CUSTOM_START_MIN
+        # The single Extra form instance; re-opening focuses it instead of
+        # stacking another window, the way G-Helper keeps one form per purpose.
+        self._extra_window = None
 
         # G-Helper's palette. Read once at construction: the window is not
         # designed to flip theme live, and re-styling every widget on the fly is
@@ -682,15 +756,13 @@ class HelperWindow:
         self._build_performance(self._panels["panelPerformance"])
         self._build_charge(self._panels["panelCharge"])
         self._build_battery(self._panels["panelBattery"])
-        self._build_startup(self._panels["panelStartup"])
-        self._build_options(self._panels["panelOptions"])
-        self._build_version(self._panels["panelVersion"])
         self._build_footer(self._panels["panelFooter"])
 
         self._elevate_frame = tk.Frame(outer, bg=p.form_back)
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
+    # -- construction (main window) ---------------------------------------
     def _place(self, widget, rect: Rect) -> None:
         """Place ``widget`` at an exact panel-local rectangle."""
         widget.place(x=rect.x, y=rect.y, width=rect.width, height=rect.height)
@@ -767,6 +839,7 @@ class HelperWindow:
         self._set_header_value(self._battery_header, "—")
         self._place(self._battery_header, BATTERY_HEADER_RECT)
 
+        # The stop limit is G-Helper's single battery slider: always visible.
         self._stop_slider = widgets.Slider(
             panel,
             palette=p,
@@ -780,6 +853,17 @@ class HelperWindow:
             accent=theme.ACCENT_STANDARD,
         )
         self._place(self._stop_slider, BATTERY_STOP_SLIDER_RECT)
+        # G-Helper applies its battery slider on release. Dell's Custom mode
+        # needs two numbers, while a Compact layout has no room for a separate
+        # Apply button, so an explicit release binds the one-write-per-drag
+        # behaviour here. It is added alongside the widget's own release handler
+        # and only fires for a real drag (programmatic ``set`` emits nothing).
+        try:
+            self._stop_slider.bind(
+                "<ButtonRelease-1>", self._on_stop_slider_release, add="+"
+            )
+        except Exception:  # noqa: BLE001 - headless stand-ins may lack bind()
+            pass
 
         self._battery_full_button = widgets.ActionButton(
             panel,
@@ -792,56 +876,40 @@ class HelperWindow:
         )
         self._place(self._battery_full_button, BATTERY_FULL_BUTTON_RECT)
 
-        self._start_slider = widgets.Slider(
+        # Compact start-threshold stepper. The 80px slot beside the slider is
+        # G-Helper's "100 %" button, so this uses the strip under it; one click
+        # raises the start value by CHARGE_START_STEP. Enabled only in Custom
+        # mode (see _update_threshold_state).
+        self._start_button = widgets.ActionButton(
             panel,
             palette=p,
-            from_=C.CUSTOM_START_MIN,
-            to=C.CUSTOM_START_MAX,
-            value=C.CUSTOM_START_MIN,
-            command=self._on_threshold_slider,
-            width=BATTERY_START_SLIDER_RECT.width,
-            height=BATTERY_START_SLIDER_RECT.height,
-            step=1,
-            accent=theme.ACCENT_STANDARD,
-        )
-        self._place(self._start_slider, BATTERY_START_SLIDER_RECT)
-
-        # G-Helper applies its single battery slider on release. Dell's Custom
-        # mode needs two numbers, so the free slot beside the start slider carries
-        # an explicit Apply action rather than writing on every drag event.
-        self._apply_charge_button = widgets.ActionButton(
-            panel,
-            palette=p,
-            text="Apply",
-            command=self._on_apply_charge,
-            width=BATTERY_APPLY_BUTTON_RECT.width,
-            height=BATTERY_APPLY_BUTTON_RECT.height,
+            text=self._start_button_text(),
+            command=self._on_start_bump,
+            width=BATTERY_START_BUTTON_RECT.width,
+            height=BATTERY_START_BUTTON_RECT.height,
             secondary=True,
+            font_px=9,
         )
-        self._place(self._apply_charge_button, BATTERY_APPLY_BUTTON_RECT)
+        self._place(self._start_button, BATTERY_START_BUTTON_RECT)
+        try:
+            self._start_button.set_enabled(False)
+        except Exception:  # noqa: BLE001
+            pass
 
-    def _build_startup(self, panel) -> None:
-        """G-Helper's ``panelStartup``: the two saved-setting checkboxes.
+    def _start_button_text(self) -> str:
+        """Caption for the compact start-threshold control, e.g. ``Start 50 %``."""
+        start = int(getattr(self, "_start_value", C.CUSTOM_START_MIN))
+        return f"Start {start} %"
 
-        The layout port dropped this row, which silently deleted both toggles --
-        the app could no longer be told to re-apply its saved settings at login
-        or whenever AC power changes. G-Helper's ``checkStartup`` is 216x50 at
-        x = 20; the second toggle sits beside it at x = 250.
-        """
-        self._startup_check = self._startup_checkbox(
-            panel,
-            text="Start with Windows",
-            variable=self._startup_var,
-            command=self._on_toggle_startup,
-            rect=STARTUP_CHECKBOX_RECT,
-        )
-        self._reapply_check = self._startup_checkbox(
-            panel,
-            text="Reapply on power change",
-            variable=self._reapply_var,
-            command=self._on_toggle_reapply,
-            rect=STARTUP_REAPPLY_RECT,
-        )
+    def _update_start_button_text(self) -> None:
+        """Show the current start threshold on the compact stepper."""
+        button = getattr(self, "_start_button", None)
+        if button is None:
+            return
+        try:
+            button.set_text(self._start_button_text())
+        except Exception:  # noqa: BLE001 - widget may be gone
+            pass
 
     def _startup_checkbox(self, panel, *, text, variable, command, rect: Rect):
         """One G-Helper check control in the window's own palette.
@@ -869,90 +937,16 @@ class HelperWindow:
         self._place(checkbox, rect)
         return checkbox
 
-    def _build_options(self, panel) -> None:
-        tk = self.tk
-        p = self.palette
-        # Elevation/helper state, stated plainly -- including which code path will
-        # carry a write. The packaged executable asks for administrator rights in
-        # its manifest, so this normally reads "administrator". A source install is
-        # not elevated, but an installed privileged helper still performs the
-        # writes; claiming they "will be refused" in that case was simply false.
-        self._privilege_label = tk.Label(
-            panel,
-            text="",
-            bg=p.form_back,
-            fg=p.fore_dim,
-            font=("Segoe UI", 8),
-            anchor="w",
-            justify="left",
-            wraplength=OPTIONS_PRIVILEGE_RECT.width,
-        )
-        self._place(self._privilege_label, OPTIONS_PRIVILEGE_RECT)
-        self._update_privilege_label()
-
-        # The error/status surface. G-Helper uses a message box; a permanent line
-        # is better for this app because most messages are informational read-back
-        # confirmations, and errors must stay visible while the poll continues.
-        self._message_var = tk.StringVar(value="")
-        self._message_label = tk.Label(
-            panel,
-            textvariable=self._message_var,
-            bg=p.form_back,
-            fg=p.fore_dim,
-            font=("Segoe UI", 8),
-            anchor="w",
-            justify="left",
-            wraplength=OPTIONS_MESSAGE_RECT.width,
-        )
-        self._place(self._message_label, OPTIONS_MESSAGE_RECT)
-
-    def _build_version(self, panel) -> None:
-        tk = self.tk
-        p = self.palette
-        self._version_label = tk.Label(
-            panel,
-            text=f"v{C.APP_VERSION}",
-            bg=p.form_back,
-            fg=p.fore_main,
-            font=("Segoe UI", 9),
-            anchor="w",
-            padx=5,
-        )
-        self._place(self._version_label, VERSION_LABEL_RECT)
-
-        # G-Helper's panelVersion docks small utility buttons on the right of the
-        # row. The port kept only the update check; the Doctor report, WMI
-        # diagnosis and BIOS password entry were deleted with it even though
-        # their code still worked. Four 140x40 buttons fit the same row.
-        specs = (
-            ("Doctor", self._show_doctor),
-            ("Diagnose", self._show_diagnosis),
-            ("BIOS pwd", self._on_password_set),
-            ("Updates", self._on_check_updates),
-        )
-        self._version_buttons: dict[str, widgets.ActionButton] = {}
-        for (caption, command), rect in zip(specs, VERSION_BUTTON_RECTS):
-            button = widgets.ActionButton(
-                panel,
-                palette=p,
-                text=caption,
-                command=command,
-                width=rect.width,
-                height=rect.height,
-                font_px=9,
-            )
-            self._place(button, rect)
-            self._version_buttons[caption] = button
-        self._update_button = self._version_buttons["Updates"]
-
     def _build_footer(self, panel) -> None:
         p = self.palette
-        # G-Helper's three equal footer buttons. The port's middle button was
-        # "Refresh", which the five-second status poll already does; the slot
-        # goes back to the deleted "Apply saved" action instead.
+        # Four equal 196x48 footer buttons, like G-Helper's docked footer row.
+        # "Apply saved" replaces the old middle "Refresh" (the poll already
+        # refreshes); "Extra…" opens the second form that carries everything
+        # that does not fit on this compact window.
         specs = (
             ("Reset to default", self._on_reset_default, "reset"),
             ("Apply saved", self._on_apply_saved, "refresh"),
+            ("Extra…", self._open_extra, None),
             ("Quit", self._quit, "power"),
         )
         self._footer_buttons: dict[str, widgets.ActionButton] = {}
@@ -969,10 +963,11 @@ class HelperWindow:
             self._place(button, rect)
             self._footer_buttons[caption] = button
 
-        # Shared hint line. G-Helper's sections have no subtitle row, but this
-        # project's honesty rules need somewhere to say "stored and read back" and
-        # to print thermal.py's mode descriptions, so it uses the footer's 20px
-        # bottom padding rather than changing the spec's geometry.
+        # The footer's 20px strip is both the hint line and the transient
+        # message/status surface: this project's honesty rules need somewhere to
+        # say "stored and read back", and errors must stay visible without
+        # opening Extra. One label carries whichever was written last.
+        self._message_var = self.tk.StringVar(value="")
         self._thermal_hint = widgets.Hint(panel, palette=p)
         try:
             self._thermal_hint.configure(
@@ -983,6 +978,185 @@ class HelperWindow:
         except Exception:  # noqa: BLE001 - theming must never break the build
             pass
         self._place(self._thermal_hint, FOOTER_HINT_RECT)
+        # ``_set_message`` writes through this alias, so its existing contract
+        # (set the text, colour it by severity) keeps working on the strip.
+        self._message_label = self._thermal_hint
+
+    # -- construction (Extra window) --------------------------------------
+    def _build_extra(self, toplevel) -> None:
+        """Build the Extra form: startup toggles, diagnostics, version/privilege.
+
+        G-Helper keeps its main form compact and moves everything that does not
+        apply to the machine into a separate form opened from a button. This is
+        that form: same 849px width, same 11px padding, same panel/header
+        language and palette, so it reads as part of the same window.
+        """
+        tk = self.tk
+        p = self.palette
+
+        outer = tk.Frame(toplevel, bg=p.form_back, padx=FORM_PADDING,
+                         pady=FORM_PADDING)
+        outer.pack(fill="both", expand=True)
+        self._extra_outer = outer
+
+        self._extra_panels: dict[str, object] = {}
+        for name, height in EXTRA_PANEL_STACK:
+            panel = tk.Frame(
+                outer, width=PANEL_WIDTH, height=height, bg=p.form_back
+            )
+            panel.pack(fill="x")
+            panel.pack_propagate(False)
+            self._extra_panels[name] = panel
+
+        self._build_extra_startup(self._extra_panels["panelExtraStartup"])
+        self._build_extra_diagnostics(
+            self._extra_panels["panelExtraDiagnostics"]
+        )
+        self._build_extra_about(self._extra_panels["panelExtraAbout"])
+
+    def _build_extra_startup(self, panel) -> None:
+        p = self.palette
+        header = widgets.PanelHeader(
+            panel,
+            palette=p,
+            title="Startup",
+            width=HEADER_WIDTH,
+            height=HEADER_HEIGHT,
+            icon="power",
+        )
+        self._place(header, EXTRA_HEADER_RECT)
+
+        # G-Helper's checkStartup geometry, moved here from the deleted
+        # panelStartup row. Both toggles persist app settings, not firmware.
+        self._startup_check = self._startup_checkbox(
+            panel,
+            text="Start with Windows",
+            variable=self._startup_var,
+            command=self._on_toggle_startup,
+            rect=EXTRA_STARTUP_CHECKBOX_RECT,
+        )
+        self._reapply_check = self._startup_checkbox(
+            panel,
+            text="Reapply on power change",
+            variable=self._reapply_var,
+            command=self._on_toggle_reapply,
+            rect=EXTRA_REAPPLY_RECT,
+        )
+
+    def _build_extra_diagnostics(self, panel) -> None:
+        p = self.palette
+        header = widgets.PanelHeader(
+            panel,
+            palette=p,
+            title="Diagnostics",
+            width=HEADER_WIDTH,
+            height=HEADER_HEIGHT,
+            icon="dot",
+        )
+        self._place(header, EXTRA_HEADER_RECT)
+
+        # The four utility actions that used to sit in the main window's version
+        # row. Same handlers and same service calls, just a roomier form.
+        specs = (
+            ("Doctor", self._show_doctor),
+            ("Diagnose WMI", self._show_diagnosis),
+            ("BIOS pwd", self._on_password_set),
+            ("Check for updates", self._on_check_updates),
+        )
+        self._extra_buttons: dict[str, widgets.ActionButton] = {}
+        for (caption, command), rect in zip(specs, extra_tool_button_rects()):
+            button = widgets.ActionButton(
+                panel,
+                palette=p,
+                text=caption,
+                command=command,
+                width=rect.width,
+                height=rect.height,
+                font_px=9,
+            )
+            self._place(button, rect)
+            self._extra_buttons[caption] = button
+        self._update_button = self._extra_buttons["Check for updates"]
+
+    def _build_extra_about(self, panel) -> None:
+        tk = self.tk
+        p = self.palette
+        header = widgets.PanelHeader(
+            panel,
+            palette=p,
+            title="About",
+            width=HEADER_WIDTH,
+            height=HEADER_HEIGHT,
+            icon="dot",
+        )
+        self._place(header, EXTRA_HEADER_RECT)
+
+        self._version_label = tk.Label(
+            panel,
+            text=f"v{C.APP_VERSION}",
+            bg=p.form_back,
+            fg=p.fore_main,
+            font=("Segoe UI", 9),
+            anchor="w",
+            padx=5,
+        )
+        self._place(self._version_label, EXTRA_VERSION_RECT)
+
+        # Elevation/helper state, stated plainly -- including which code path
+        # will carry a write. This was the main window's options row; it lives
+        # here now, with the full sentence rather than a clipped single line.
+        self._privilege_label = tk.Label(
+            panel,
+            text="",
+            bg=p.form_back,
+            fg=p.fore_dim,
+            font=("Segoe UI", 8),
+            anchor="w",
+            justify="left",
+            wraplength=EXTRA_PRIVILEGE_RECT.width,
+        )
+        self._place(self._privilege_label, EXTRA_PRIVILEGE_RECT)
+        self._update_privilege_label()
+
+    def _open_extra(self) -> None:
+        """Open the Extra form, or focus the one already open.
+
+        G-Helper keeps a single instance of each form: a second click brings the
+        existing window forward instead of stacking duplicates. Closing it hides
+        it, so reopening restores the same window (and its state).
+        """
+        extra = getattr(self, "_extra_window", None)
+        if extra is not None:
+            try:
+                if extra.winfo_exists():
+                    extra.deiconify()
+                    extra.lift()
+                    extra.focus_force()
+                    return
+            except Exception:  # noqa: BLE001 - window may be closing
+                pass
+
+        extra = self.tk.Toplevel(self.root)
+        self._extra_window = extra
+        configure_extra_window(extra, palette=self.palette)
+        extra.protocol("WM_DELETE_WINDOW", self._hide_extra)
+        self._build_extra(extra)
+        try:
+            extra.deiconify()
+            extra.lift()
+            extra.focus_force()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _hide_extra(self) -> None:
+        """Hide the Extra form; it stays a single reusable instance."""
+        extra = getattr(self, "_extra_window", None)
+        if extra is None:
+            return
+        try:
+            extra.withdraw()
+        except Exception:  # noqa: BLE001 - window may be gone
+            pass
 
     # -- elevation --------------------------------------------------------
     def _maybe_offer_elevation(self, caps) -> None:
@@ -1041,7 +1215,7 @@ class HelperWindow:
     def _grow_window_for_banner(self) -> None:
         """Make room for the conditional elevation banner.
 
-        The ported layout is exactly 836px tall, so clipping the banner would
+        The ported layout is exactly 574px tall, so clipping the banner would
         silently remove the only way to fix a firmware access-denied state. Only
         the abnormal case grows the window, and it is re-placed afterwards so it
         keeps sitting above the tray rather than growing off the bottom edge.
@@ -1135,8 +1309,13 @@ class HelperWindow:
         else:
             text = "administrator: unknown"
             colour = self.palette.fore_dim
+        label = getattr(self, "_privilege_label", None)
+        if label is None:
+            # The Extra form has not been opened yet; _build_extra calls this
+            # again as soon as its label exists.
+            return
         try:
-            self._privilege_label.configure(text=text, fg=colour)
+            label.configure(text=text, fg=colour)
         except Exception:  # noqa: BLE001
             pass
 
@@ -1262,18 +1441,17 @@ class HelperWindow:
     def _set_charge_actions_enabled(self, enabled: bool) -> None:
         """Enable/disable the write affordances without touching the threshold rule.
 
-        The sliders and Apply are only meaningful in Custom mode, so the final
+        The threshold controls are only meaningful in Custom mode, so the final
         state is decided by :meth:`_update_threshold_state`; this only carries the
         capability verdict. Called with the rest of the group so an absent
-        attribute cannot leave a live Apply button behind.
+        attribute cannot leave a live stepper behind.
         """
         if enabled:
             return
         for widget in (
-            getattr(self, "_start_slider", None),
             getattr(self, "_stop_slider", None),
             getattr(self, "_battery_full_button", None),
-            getattr(self, "_apply_charge_button", None),
+            getattr(self, "_start_button", None),
         ):
             try:
                 widget.set_enabled(False)
@@ -1331,7 +1509,16 @@ class HelperWindow:
         try:
             hint.set_text(text)
         except Exception:  # noqa: BLE001
-            pass
+            return
+        # The same 20px strip carries severity-coloured _set_message output, so
+        # restoring the hint's own subdued colour keeps a normal hint from
+        # inheriting an earlier error's red/green.
+        colour = getattr(getattr(self, "palette", None), "fore_dim", None)
+        if colour:
+            try:
+                hint.configure(foreground=colour)
+            except Exception:  # noqa: BLE001
+                pass
 
     # -- thermal selection -------------------------------------------------
     def _select_and_apply_thermal(self, name: str) -> None:
@@ -1510,10 +1697,8 @@ class HelperWindow:
         self._charge_var.set(config.mode.value)
         self._mark_selected(self._charge_buttons, config.mode)
         if config.start is not None:
-            try:
-                self._start_slider.set(int(config.start))
-            except Exception:  # noqa: BLE001 - widget may be gone
-                pass
+            self._start_value = int(config.start)
+            self._update_start_button_text()
         if config.stop is not None:
             try:
                 self._stop_slider.set(int(config.stop))
@@ -1563,13 +1748,13 @@ class HelperWindow:
         self._set_thermal_hint(text)
 
     def _update_threshold_state(self) -> None:
-        """Enable the custom thresholds and Apply only in Custom mode.
+        """Enable the Custom threshold controls only in Custom mode.
 
-        Both sliders and the Apply action stay visible at all times -- the panel
-        geometry is G-Helper's -- but only Custom lets them take input. They are
-        additionally gated on a write route: when the capability probe says the
-        firmware is unwritable and no helper can perform the write, a live Apply
-        button would only produce a raw error.
+        The stop slider and the compact start stepper stay visible at all times
+        -- the panel geometry is G-Helper's -- but only Custom lets them take
+        input. They are additionally gated on a write route: when the capability
+        probe says the firmware is unwritable and no helper can perform the write,
+        a live control would only produce a raw error.
 
         ``_charge_can_change`` defaults to True (fail open) until a probe says
         otherwise; the capability path disables the actions explicitly.
@@ -1580,9 +1765,8 @@ class HelperWindow:
         custom = wants_thresholds and writable
 
         for widget in (
-            getattr(self, "_start_slider", None),
             getattr(self, "_stop_slider", None),
-            getattr(self, "_apply_charge_button", None),
+            getattr(self, "_start_button", None),
         ):
             try:
                 widget.set_enabled(custom)
@@ -1594,24 +1778,67 @@ class HelperWindow:
             pass
 
     def _on_threshold_slider(self) -> None:
-        """Preview the Custom thresholds; nothing is written until Apply.
+        """Preview the Custom thresholds; the write happens on release.
 
-        The slider fires continuously while dragging. Custom mode needs two
-        coherent numbers, so the Apply action commits them and the service
-        verifies the read-back. Writing per drag event would mean a firmware
-        write per pixel.
+        The slider fires continuously while dragging, and one firmware write per
+        drag event would hammer the firmware, so a drag only updates the hint.
+        ``_on_stop_slider_release`` commits the single coherent pair once the
+        drag is over (G-Helper's battery slider behaves the same way).
         """
-        start_slider = getattr(self, "_start_slider", None)
         stop_slider = getattr(self, "_stop_slider", None)
-        if start_slider is None or stop_slider is None:
+        if stop_slider is None:
             return
         try:
-            start, stop = start_slider.get(), stop_slider.get()
+            stop = int(stop_slider.get())
         except Exception:  # noqa: BLE001 - widget may be disabled or gone
             return
+        start = int(getattr(self, "_start_value", C.CUSTOM_START_MIN))
         self._set_thermal_hint(
-            f"Custom thresholds: {start}–{stop} % (not stored yet; click Apply)."
+            f"Custom thresholds: {start}–{stop} % "
+            "(not stored yet; release the slider to apply)."
         )
+
+    def _on_stop_slider_release(self, _event=None) -> None:
+        """Commit the charge limit when the stop-slider drag ends.
+
+        One write per completed drag, exactly like G-Helper's battery slider
+        (which applies on release). Programmatic ``Slider.set`` calls used for
+        firmware sync never emit this event, so a status poll cannot echo a
+        write back into the firmware.
+        """
+        mode = ChargeMode.from_token(self._charge_var.get())
+        if mode is not ChargeMode.CUSTOM:
+            return
+        if not getattr(self, "_charge_can_change", True):
+            return
+        self._on_apply_charge(target=ChargeMode.CUSTOM)
+
+    def _on_start_bump(self) -> None:
+        """Raise the Custom start threshold by one step, then apply it.
+
+        Dell requires ``stop - start >= CUSTOM_MIN_GAP``, so the stepper wraps
+        back to the minimum instead of stepping past the highest start the
+        current stop value allows. Applying goes through the same verified write
+        path as the slider, so a refusal reverts to the firmware's report.
+        """
+        mode = ChargeMode.from_token(self._charge_var.get())
+        if mode is not ChargeMode.CUSTOM:
+            return
+        if not getattr(self, "_charge_can_change", True):
+            return
+        try:
+            stop = int(self._stop_slider.get())
+        except Exception:  # noqa: BLE001 - widget may be gone
+            return
+        start = int(getattr(self, "_start_value", C.CUSTOM_START_MIN))
+        highest = min(C.CUSTOM_START_MAX, stop - C.CUSTOM_MIN_GAP)
+        nxt = start + CHARGE_START_STEP
+        if nxt > highest or nxt < C.CUSTOM_START_MIN:
+            nxt = C.CUSTOM_START_MIN
+        self._start_value = nxt
+        self._update_start_button_text()
+        self._set_thermal_hint(f"Start threshold: {nxt} % (stop {stop} %).")
+        self._on_apply_charge(target=ChargeMode.CUSTOM)
 
     def _on_charge_full(self) -> None:
         """G-Helper's ``buttonBatteryFull``: set the limit to 100 % (Standard)."""
@@ -1690,7 +1917,13 @@ class HelperWindow:
         self._maybe_refresh_thermal()
 
     def _set_message(self, text: str, *, severity: str = "info") -> None:
-        """Write the permanent status/error line above the version row."""
+        """Write the transient status/error line in the footer's 20px strip.
+
+        It shares that strip with the mode hint (``_set_thermal_hint``), so the
+        last writer wins: errors stay visible on the compact main window without
+        the user having to open Extra, and the next periodic hint replaces them
+        once the mode is re-read.
+        """
         dark = bool(getattr(self.palette, "dark", True))
         if dark:
             colours = {
@@ -1710,8 +1943,18 @@ class HelperWindow:
             self._message_var.set(text)
         except Exception:  # noqa: BLE001 - window may be closing
             return
+        label = getattr(self, "_message_label", None)
+        if label is None:
+            return
         try:
-            self._message_label.configure(foreground=colours.get(severity, colours["info"]))
+            label.set_text(text)
+        except Exception:  # noqa: BLE001 - plain labels take ``configure``
+            try:
+                label.configure(text=text)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            label.configure(foreground=colours.get(severity, colours["info"]))
         except Exception:  # noqa: BLE001
             pass
 
@@ -1947,7 +2190,7 @@ class HelperWindow:
         start = stop = None
         if mode.needs_thresholds:
             try:
-                start = int(self._start_slider.get())
+                start = int(getattr(self, "_start_value", C.CUSTOM_START_MIN))
                 stop = int(self._stop_slider.get())
             except (TypeError, ValueError):
                 self._set_message("Thresholds must be whole numbers.", severity="error")
@@ -2193,9 +2436,15 @@ class HelperWindow:
             pass
 
     def _on_close(self) -> None:
-        """Hide to the tray when one exists; otherwise exit."""
+        """Hide to the tray when one exists; otherwise exit.
+
+        The Extra form is hidden too: it belongs to this window, and leaving it
+        on screen after the main form went to the tray would look like a stray
+        window.
+        """
         if self.tray is not None:
             try:
+                self._hide_extra()
                 self.root.withdraw()
                 self.tray.notify("XPS Helper is still running in the tray.")
                 return

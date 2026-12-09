@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from xpshelper import constants as C
 from xpshelper.errors import ValidationError
 from xpshelper.gui.app import (
     THERMAL_MODE_ORDER,
@@ -188,9 +189,8 @@ def _capability_window(
     """
     window = SimpleNamespace(
         _charge_buttons={m: FakeButton(m.label) for m in ChargeMode},
-        _apply_charge_button=FakeButton("Apply"),
         _battery_full_button=FakeButton("100 %"),
-        _start_slider=FakeSlider(60),
+        _start_button=FakeButton("Start 50 %"),
         _stop_slider=FakeSlider(80),
         _charge_can_change=True,
     )
@@ -213,9 +213,8 @@ def test_absent_charge_attribute_disables_all_charge_controls():
     window._apply_capabilities(caps)
 
     assert set(_states(window._charge_buttons).values()) == {"disabled"}
-    assert window._apply_charge_button.state == "disabled"
     assert window._battery_full_button.state == "disabled"
-    assert window._start_slider.state == "disabled"
+    assert window._start_button.state == "disabled"
     assert window._stop_slider.state == "disabled"
     assert window._charge_can_change is False
 
@@ -544,11 +543,11 @@ def _charge_window() -> tuple[SimpleNamespace, dict]:
     window = SimpleNamespace(
         _charge_buttons={mode: FakeButton(mode.label) for mode in ChargeMode},
         _charge_var=_StringVar(ChargeMode.STANDARD.value),
-        _start_slider=FakeSlider(60),
+        _start_value=C.CUSTOM_START_MIN,
+        _start_button=FakeButton("Start 50 %"),
         _stop_slider=FakeSlider(80),
         _charge_header=FakeHeader(),
         _battery_header=FakeHeader(),
-        _apply_charge_button=FakeButton("Apply"),
         _battery_full_button=FakeButton("100 %"),
         _thermal_hint=FakeWidget(text=""),
         _confirmed_charge=ChargeConfig(ChargeMode.STANDARD),
@@ -583,6 +582,8 @@ def _charge_window() -> tuple[SimpleNamespace, dict]:
         "_select_charge_mode",
         "_on_apply_charge",
         "_on_charge_full",
+        "_start_button_text",
+        "_update_start_button_text",
     ):
         setattr(window, name, getattr(HelperWindow, name).__get__(window))
     return window, calls
@@ -595,6 +596,8 @@ def _custom_charge_window() -> tuple[SimpleNamespace, dict]:
     window._update_threshold_state = HelperWindow._update_threshold_state.__get__(window)
     window._on_charge_mode_changed = HelperWindow._on_charge_mode_changed.__get__(window)
     window._on_threshold_slider = HelperWindow._on_threshold_slider.__get__(window)
+    window._on_stop_slider_release = HelperWindow._on_stop_slider_release.__get__(window)
+    window._on_start_bump = HelperWindow._on_start_bump.__get__(window)
     return window, calls
 
 
@@ -651,21 +654,23 @@ def test_a_non_custom_charge_click_applies_immediately():
 
 
 # ---------------------------------------------------------------------------
-# Custom charge mode: thresholds are revealed and applied explicitly
+# Custom charge mode: one row, one slider and a compact start-threshold stepper
 # ---------------------------------------------------------------------------
-def test_selecting_custom_reveals_the_thresholds_and_apply_without_writing():
-    window, calls = _custom_charge_window()
-    window._start_slider.set_enabled(False)
+def _disable_custom_controls(window) -> None:
+    window._start_button.set_enabled(False)
     window._stop_slider.set_enabled(False)
-    window._apply_charge_button.set_enabled(False)
+
+
+def test_selecting_custom_enables_its_threshold_controls_without_writing():
+    window, calls = _custom_charge_window()
+    _disable_custom_controls(window)
 
     window._select_charge_mode(ChargeMode.CUSTOM.value)
 
     assert _selected(window._charge_buttons) == {ChargeMode.CUSTOM}
-    assert window._start_slider.enabled is True
+    assert window._start_button.enabled is True
     assert window._stop_slider.enabled is True
-    assert window._apply_charge_button.enabled is True
-    # Custom is applied with the explicit Apply action, never on selection.
+    # Select still only reveals the thresholds; nothing is written yet.
     assert calls["async"] == []
     assert calls["charge_calls"] == []
 
@@ -673,7 +678,7 @@ def test_selecting_custom_reveals_the_thresholds_and_apply_without_writing():
 def test_custom_apply_sends_both_threshold_values():
     window, calls = _custom_charge_window()
     window._select_charge_mode(ChargeMode.CUSTOM.value)
-    window._start_slider.set(55)
+    window._start_value = 55
     window._stop_slider.set(70)
 
     window._on_apply_charge()
@@ -687,28 +692,26 @@ def test_custom_apply_sends_both_threshold_values():
     assert "Custom" in calls["messages"][-1][1]
 
 
-def test_apply_and_thresholds_are_disabled_when_writing_is_impossible():
+def test_the_threshold_controls_are_disabled_when_writing_is_impossible():
     window, _calls = _custom_charge_window()
     window._charge_can_change = False
     window._charge_var.set(ChargeMode.CUSTOM.value)
 
     window._update_threshold_state()
 
-    assert window._start_slider.enabled is False
+    assert window._start_button.enabled is False
     assert window._stop_slider.enabled is False
-    assert window._apply_charge_button.enabled is False
     assert window._battery_full_button.enabled is False
 
 
-def test_a_base_mode_leaves_the_custom_apply_disabled():
+def test_a_base_mode_leaves_the_custom_controls_disabled():
     window, _calls = _custom_charge_window()
     window._charge_var.set(ChargeMode.STANDARD.value)
 
     window._update_threshold_state()
 
-    assert window._start_slider.enabled is False
+    assert window._start_button.enabled is False
     assert window._stop_slider.enabled is False
-    assert window._apply_charge_button.enabled is False
     # Standard/100 % remains available outside Custom mode.
     assert window._battery_full_button.enabled is True
 
@@ -723,14 +726,102 @@ def test_the_battery_panels_100_percent_button_requests_standard_mode():
     assert window._charge_var.get() == ChargeMode.STANDARD.value
 
 
-def test_threshold_slider_drag_does_not_write_until_apply():
-    """The slider fires continuously; writing per event would hammer the firmware."""
+def test_a_stop_slider_drag_only_previews_and_the_release_applies():
+    """One write per completed drag, like G-Helper's battery slider."""
     window, calls = _custom_charge_window()
+    window._select_charge_mode(ChargeMode.CUSTOM.value)
+    calls["async"].clear()
+
     window._on_threshold_slider()
 
     assert calls["charge_calls"] == []
     assert "not stored yet" in window._thermal_hint.text
-    assert "click Apply" in window._thermal_hint.text
+    assert "release the slider" in window._thermal_hint.text
+
+    window._on_stop_slider_release()
+
+    work, _done = calls["async"][-1]
+    work()
+    assert calls["charge_calls"][-1] == (ChargeMode.CUSTOM, 50, 80)
+
+
+def test_a_stop_slider_release_outside_custom_does_not_write():
+    window, calls = _custom_charge_window()
+    window._charge_var.set(ChargeMode.STANDARD.value)
+
+    window._on_stop_slider_release()
+
+    assert calls["async"] == []
+    assert calls["charge_calls"] == []
+
+
+def test_the_start_stepper_raises_the_start_value_by_five_and_applies():
+    window, calls = _custom_charge_window()
+    window._select_charge_mode(ChargeMode.CUSTOM.value)
+    calls["async"].clear()
+
+    assert window._start_value == C.CUSTOM_START_MIN
+    window._on_start_bump()
+
+    assert window._start_value == 55
+    assert window._start_button.options["text"] == "Start 55 %"
+    work, _done = calls["async"][-1]
+    work()
+    assert calls["charge_calls"][-1] == (ChargeMode.CUSTOM, 55, 80)
+
+
+def test_the_start_stepper_wraps_instead_of_breaking_the_minimum_gap():
+    """Dell needs stop - start >= 5; stepping past it would be refused."""
+    window, calls = _custom_charge_window()
+    window._select_charge_mode(ChargeMode.CUSTOM.value)
+    window._start_value = 75
+    window._stop_slider.set(80)
+
+    window._on_start_bump()
+
+    assert window._start_value == C.CUSTOM_START_MIN
+    assert window._start_button.options["text"] == "Start 50 %"
+    work, _done = calls["async"][-1]
+    work()
+    assert calls["charge_calls"][-1] == (ChargeMode.CUSTOM, 50, 80)
+
+
+def test_the_start_stepper_is_inert_outside_custom_mode():
+    window, calls = _custom_charge_window()
+    window._charge_var.set(ChargeMode.STANDARD.value)
+
+    window._on_start_bump()
+
+    assert window._start_value == C.CUSTOM_START_MIN
+    assert calls["async"] == []
+
+
+def test_the_start_stepper_label_follows_the_reported_configuration():
+    window, _calls = _charge_window()
+    window._show_charge_config(
+        ChargeConfig(ChargeMode.CUSTOM, start=70, stop=90)
+    )
+
+    assert window._start_value == 70
+    assert window._start_button.options["text"] == "Start 70 %"
+
+
+def test_a_failed_start_stepper_write_reverts_the_label_and_value():
+    window, calls = _custom_charge_window()
+    window._confirmed_charge = ChargeConfig(ChargeMode.CUSTOM, start=60, stop=80)
+    window._show_charge_config(window._confirmed_charge)
+    window._select_charge_mode(ChargeMode.CUSTOM.value)
+
+    window._on_start_bump()
+    assert window._start_value == 65
+
+    _work, done = calls["async"][-1]
+    done(None, ValidationError("the firmware refused the charge write"))
+
+    assert calls["errors"]
+    # Back to the last firmware-reported configuration, not the clicked value.
+    assert window._start_value == 60
+    assert window._start_button.options["text"] == "Start 60 %"
 
 
 # ---------------------------------------------------------------------------
@@ -1429,4 +1520,116 @@ def test_wmi_diagnosis_opens_the_same_scrolling_popup(monkeypatch):
 
     assert shown == {"title": "WMI diagnosis", "text": "WMI OUTPUT"}
     assert messages[-1] == ("ok", "WMI diagnosis complete.")
+
+
+# ---------------------------------------------------------------------------
+# Extra window: one instance, focused on reopen (G-Helper keeps one form each)
+# ---------------------------------------------------------------------------
+class _FakeToplevel:
+    """Records the Extra form's lifecycle without creating a Tk window."""
+
+    def __init__(self, parent) -> None:
+        self.parent = parent
+        self.title_calls: list[str] = []
+        self.geometry_calls: list[str] = []
+        self.resizable_calls: list[tuple[bool, bool]] = []
+        self.protocol_calls: list[tuple] = []
+        self.options: dict = {}
+        self.deiconify_calls = 0
+        self.lift_calls = 0
+        self.focus_calls = 0
+        self.withdraw_calls = 0
+
+    def title(self, value: str) -> None:
+        self.title_calls.append(value)
+
+    def geometry(self, value: str) -> None:
+        self.geometry_calls.append(value)
+
+    def resizable(self, width: bool, height: bool) -> None:
+        self.resizable_calls.append((width, height))
+
+    def configure(self, **options) -> None:
+        self.options.update(options)
+
+    def protocol(self, *args) -> None:
+        self.protocol_calls.append(args)
+
+    def deiconify(self) -> None:
+        self.deiconify_calls += 1
+
+    def lift(self) -> None:
+        self.lift_calls += 1
+
+    def focus_force(self) -> None:
+        self.focus_calls += 1
+
+    def withdraw(self) -> None:
+        self.withdraw_calls += 1
+
+    def winfo_exists(self) -> bool:
+        return True
+
+
+class _FakeToplevelTk:
+    def __init__(self) -> None:
+        self.toplevels: list[_FakeToplevel] = []
+
+    def Toplevel(self, parent) -> _FakeToplevel:
+        toplevel = _FakeToplevel(parent)
+        self.toplevels.append(toplevel)
+        return toplevel
+
+
+def _extra_form_stub(monkeypatch) -> tuple[SimpleNamespace, list]:
+    """A window whose Extra build step is recorded instead of run."""
+    from xpshelper.gui import app as gui_app
+
+    monkeypatch.setattr(gui_app, "work_area", lambda root=None: (0, 0, 1920, 1040))
+    window = SimpleNamespace(
+        tk=_FakeToplevelTk(),
+        root=object(),
+        palette=SimpleNamespace(form_back="#1c1c1c", dark=True),
+        _extra_window=None,
+    )
+    built: list = []
+    window._build_extra = lambda toplevel: built.append(toplevel)
+    for name in ("_open_extra", "_hide_extra"):
+        setattr(window, name, getattr(HelperWindow, name).__get__(window))
+    return window, built
+
+
+def test_the_extra_form_opens_once_and_reopening_focuses_the_same_window(monkeypatch):
+    window, built = _extra_form_stub(monkeypatch)
+
+    window._open_extra()
+    extra = window._extra_window
+    assert window.tk.toplevels == [extra]
+    assert built == [extra]
+    assert extra.geometry_calls == ["849x520+1061+510"]
+    assert extra.resizable_calls == [(False, False)]
+    assert extra.deiconify_calls == 1
+
+    window._open_extra()
+
+    assert window.tk.toplevels == [extra], "a second click must not stack a form"
+    assert built == [extra], "the form must not be rebuilt"
+    assert extra.deiconify_calls == 2
+    assert extra.lift_calls == 2
+    assert extra.focus_calls == 2
+
+
+def test_closing_the_extra_form_hides_it_and_reopening_reuses_it(monkeypatch):
+    window, built = _extra_form_stub(monkeypatch)
+
+    window._open_extra()
+    extra = window._extra_window
+    window._hide_extra()
+    assert extra.withdraw_calls == 1
+
+    window._open_extra()
+
+    assert window.tk.toplevels == [extra]
+    assert built == [extra]
+    assert extra.deiconify_calls == 2
 

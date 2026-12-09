@@ -60,14 +60,21 @@ class _FakeGeometryRoot:
         self.bg = options.get("bg")
 
 
-def test_window_is_g_helper_sized_with_a_11px_form_padding():
-    assert (gui_app.CLIENT_WIDTH, gui_app.CLIENT_HEIGHT) == (849, 836)
+def test_window_is_compact_like_g_helper_and_keeps_the_11px_form_padding():
+    """G-Helper's form grows and shrinks; ours must not show empty sections.
+
+    The design-time stack was 836px tall. Only the four sections that apply to
+    this machine are laid out, so the client area is the compact 849x574:
+    11 + 208 + 144 + 112 + 88 + 11.
+    """
+    assert (gui_app.CLIENT_WIDTH, gui_app.CLIENT_HEIGHT) == (849, 574)
     assert gui_app.FORM_PADDING == 11
     assert gui_app.PANEL_WIDTH == 827
     assert gui_app.PANEL_WIDTH + 2 * gui_app.FORM_PADDING == gui_app.CLIENT_WIDTH
+    assert sum(height for _name, height in gui_app.PANEL_STACK) + 2 * 11 == 574
 
 
-def test_configure_window_applies_the_exact_client_geometry(monkeypatch):
+def test_configure_window_applies_the_exact_compact_client_geometry(monkeypatch):
     # Pin the work area so the assertion is about OUR arithmetic, not this
     # machine's screen: the window is placed above the tray, bottom right.
     monkeypatch.setattr(gui_app, "work_area", lambda root=None: (0, 0, 1920, 1040))
@@ -75,9 +82,9 @@ def test_configure_window_applies_the_exact_client_geometry(monkeypatch):
     gui_app.configure_window(root, palette=theme.DARK)
 
     assert root.title_calls == [f"XPS Helper {C.APP_VERSION}"]
-    assert root.geometry_calls == ["849x836+1061+194"]
+    assert root.geometry_calls == ["849x574+1061+456"]
     assert root.resizable_calls == [(False, False)]
-    assert root.minsize_calls == [(849, 836)]
+    assert root.minsize_calls == [(849, 574)]
     assert root.bg == theme.DARK.form_back
 
 
@@ -86,26 +93,26 @@ def test_configure_window_applies_the_exact_client_geometry(monkeypatch):
 # ---------------------------------------------------------------------------
 def test_window_pops_up_bottom_right_ten_pixels_from_the_edges():
     """G-Helper: Left = work.Right - 10 - Width, Top = work.Bottom - 10 - Height."""
-    x, y = gui_app.bottom_right_position((0, 0, 1920, 1040), 849, 836)
-    assert (x, y) == (1920 - 10 - 849, 1040 - 10 - 836)
+    x, y = gui_app.bottom_right_position((0, 0, 1920, 1040), 849, 574)
+    assert (x, y) == (1920 - 10 - 849, 1040 - 10 - 574)
     assert gui_app.SCREEN_MARGIN == 10
 
 
 def test_a_top_docked_taskbar_flips_the_window_to_the_top_edge():
     """With the taskbar at the top the tray is up there, so G-Helper anchors top."""
-    x, y = gui_app.bottom_right_position((0, 48, 1920, 1080), 849, 836)
+    x, y = gui_app.bottom_right_position((0, 48, 1920, 1080), 849, 574)
     assert x == 1920 - 10 - 849
     assert y == 48 + 10
 
 
 def test_placement_clamps_inside_a_small_work_area():
-    x, y = gui_app.bottom_right_position((0, 0, 800, 600), 849, 836)
+    x, y = gui_app.bottom_right_position((0, 0, 800, 500), 849, 574)
     assert (x, y) == (0, 0)
 
 
 def test_window_geometry_carries_the_position():
-    geometry = gui_app.window_geometry(849, 836)
-    assert geometry.startswith("849x836+")
+    geometry = gui_app.window_geometry(849, 574)
+    assert geometry.startswith("849x574+")
     assert geometry.count("+") == 2
 
 
@@ -134,7 +141,7 @@ def test_elevation_banner_keeps_the_window_above_the_tray(monkeypatch):
     normal = window._window_geometry()
     window._banner_shown = True
     grown = window._window_geometry()
-    assert normal == "849x836+1061+194"
+    assert normal == "849x574+1061+456"
     assert grown == f"849x{gui_app.CLIENT_HEIGHT + gui_app.ELEVATION_BANNER_HEIGHT}+1061" \
         f"+{1040 - 10 - (gui_app.CLIENT_HEIGHT + gui_app.ELEVATION_BANNER_HEIGHT)}"
 
@@ -155,27 +162,20 @@ def test_unset_theme_uses_the_specs_dark_palette(monkeypatch):
 # ---------------------------------------------------------------------------
 # Panel stack
 # ---------------------------------------------------------------------------
-def test_panel_stack_order_and_heights_match_the_spec():
+def test_panel_stack_order_and_heights_match_the_compact_layout():
     assert [name for name, _ in gui_app.PANEL_STACK] == [
         "panelPerformance",
         "panelCharge",
         "panelBattery",
-        "panelStartup",
-        "panelOptions",
-        "panelVersion",
         "panelFooter",
     ]
-    assert [height for _, height in gui_app.PANEL_STACK] == [
-        208, 208, 160, 50, 50, 50, 88
-    ]
+    assert [height for _, height in gui_app.PANEL_STACK] == [208, 144, 112, 88]
 
 
 def test_panels_are_stacked_flush_inside_the_form_padding():
     origins = gui_app.panel_origins()
 
-    assert [rect.y for _name, rect in origins] == [
-        11, 219, 427, 587, 637, 687, 737
-    ]
+    assert [rect.y for _name, rect in origins] == [11, 219, 363, 475]
     assert all(rect.x == 11 for _name, rect in origins)
     assert all(rect.width == 827 for _name, rect in origins)
 
@@ -201,11 +201,14 @@ def test_performance_section_matches_g_helpers_table_geometry():
     assert [rect.x for rect in rects] == [24, 221, 418, 615]
 
 
-def test_charge_section_has_five_equal_columns_and_spec_accents():
+def test_charge_section_is_one_compact_row_of_five_and_keeps_spec_accents():
+    assert gui_app.CHARGE_HEADER_RECT == gui_app.Rect(20, 16, 787, 40)
+    assert gui_app.CHARGE_TABLE_RECT == gui_app.Rect(20, 56, 787, 72)
+
     rects = gui_app.charge_button_rects()
     assert len(rects) == 5
-    assert all((rect.width, rect.height) == (149, 120) for rect in rects)
-    assert all(rect.y == 64 for rect in rects)
+    assert all((rect.width, rect.height) == (149, 64) for rect in rects)
+    assert all(rect.y == 60 for rect in rects)  # table y=56 + 4 margin
     assert [rect.x for rect in rects] == [24, 182, 340, 497, 654]
 
     order = gui_app.CHARGE_MODE_ORDER
@@ -242,40 +245,65 @@ def test_thermal_buttons_use_the_spec_order_and_accents():
     ]
 
 
-def test_battery_panel_geometry_matches_the_spec():
-    assert gui_app.BATTERY_HEADER_RECT == gui_app.Rect(20, 15, 787, 44)
-    assert gui_app.BATTERY_STOP_SLIDER_RECT == gui_app.Rect(20, 60, 707, 40)
-    assert gui_app.BATTERY_FULL_BUTTON_RECT == gui_app.Rect(728, 62, 73, 36)
-    assert gui_app.BATTERY_START_SLIDER_RECT == gui_app.Rect(20, 104, 707, 40)
-    assert gui_app.BATTERY_APPLY_BUTTON_RECT == gui_app.Rect(728, 104, 73, 36)
-
-
-def test_startup_row_geometry_matches_g_helpers_panel_startup():
-    # G-Helper's checkStartup is 216x50 at x = 20; the second checkbox is
-    # docked beside it. Both sit in a 50px panel between battery and options.
-    assert gui_app.STARTUP_CHECKBOX_RECT == gui_app.Rect(20, 0, 216, 50)
-    assert gui_app.STARTUP_REAPPLY_RECT == gui_app.Rect(250, 0, 240, 50)
-
-
-def test_version_row_and_footer_geometry_match_the_spec():
-    assert gui_app.VERSION_LABEL_RECT == gui_app.Rect(20, 5, 195, 40)
-
-    # Four 140x40 buttons right-docked at G-Helper's inner positions.
-    assert gui_app.version_button_rects() == (
-        gui_app.Rect(215, 5, 140, 40),
-        gui_app.Rect(359, 5, 140, 40),
-        gui_app.Rect(503, 5, 140, 40),
-        gui_app.Rect(647, 5, 140, 40),
+def test_battery_panel_geometry_matches_the_compact_spec():
+    assert gui_app.BATTERY_HEADER_RECT == gui_app.Rect(20, 12, 787, 44)
+    assert gui_app.BATTERY_STOP_SLIDER_RECT == gui_app.Rect(20, 56, 707, 36)
+    assert gui_app.BATTERY_FULL_BUTTON_RECT == gui_app.Rect(728, 58, 73, 32)
+    # The start threshold shares the row's right-hand column: the 80px slot at
+    # x=728 is the 100 % button, so the stepper uses the strip under it.
+    assert gui_app.BATTERY_START_BUTTON_RECT == gui_app.Rect(728, 92, 73, 18)
+    assert gui_app.CHARGE_START_STEP == 5
+    # Nothing overlaps, and everything stays inside the 112px panel.
+    battery_rects = (
+        gui_app.BATTERY_HEADER_RECT,
+        gui_app.BATTERY_STOP_SLIDER_RECT,
+        gui_app.BATTERY_FULL_BUTTON_RECT,
+        gui_app.BATTERY_START_BUTTON_RECT,
     )
-    assert gui_app.VERSION_BUTTON_XS == (215, 359, 503, 647)
+    for rect in battery_rects:
+        assert rect.x >= 0 and rect.y >= 0
+        assert rect.right <= gui_app.PANEL_WIDTH - 20
+        assert rect.bottom <= 112
+    full, start = gui_app.BATTERY_FULL_BUTTON_RECT, gui_app.BATTERY_START_BUTTON_RECT
+    assert start.y >= full.bottom and start.x == full.x
 
+
+def test_footer_has_four_equal_196x48_buttons_and_the_20px_strip():
     assert gui_app.FOOTER_TABLE_RECT == gui_app.Rect(20, 10, 787, 58)
     footer = gui_app.footer_button_rects()
-    assert len(footer) == 3
-    assert all(rect.height == 48 for rect in footer)
-    assert [rect.x for rect in footer] == [24, 287, 549]
-    # Three equal columns: no button is more than a pixel off 254.
-    assert all(abs(rect.width - 254) <= 1 for rect in footer)
+    assert len(footer) == 4
+    assert all((rect.width, rect.height) == (196, 48) for rect in footer)
+    assert all(rect.y == 15 for rect in footer)
+    assert [rect.x for rect in footer] == [20, 217, 414, 611]
+    # Four 196px buttons plus three 1px separators fill the 787px table.
+    assert footer[-1].right == gui_app.FOOTER_TABLE_RECT.right
+    assert gui_app.FOOTER_HINT_RECT == gui_app.Rect(20, 68, 787, 20)
+
+
+def test_extra_window_geometry_is_a_second_compact_g_helper_form():
+    assert gui_app.EXTRA_CLIENT_WIDTH == gui_app.CLIENT_WIDTH == 849
+    assert gui_app.EXTRA_CLIENT_HEIGHT == 520
+    assert [name for name, _ in gui_app.EXTRA_PANEL_STACK] == [
+        "panelExtraStartup",
+        "panelExtraDiagnostics",
+        "panelExtraAbout",
+    ]
+    assert [height for _, height in gui_app.EXTRA_PANEL_STACK] == [168, 168, 162]
+    origins = gui_app.extra_panel_origins()
+    assert [rect.y for _name, rect in origins] == [11, 179, 347]
+    assert all(rect.x == 11 and rect.width == 827 for _name, rect in origins)
+    assert origins[-1][1].bottom + 11 == 520
+
+    assert gui_app.EXTRA_STARTUP_CHECKBOX_RECT == gui_app.Rect(20, 76, 216, 50)
+    assert gui_app.EXTRA_REAPPLY_RECT == gui_app.Rect(250, 76, 240, 50)
+    assert gui_app.EXTRA_VERSION_RECT == gui_app.Rect(20, 20, 195, 40)
+    assert gui_app.EXTRA_PRIVILEGE_RECT == gui_app.Rect(20, 72, 787, 60)
+    assert gui_app.extra_tool_button_rects() == (
+        gui_app.Rect(20, 76, 180, 40),
+        gui_app.Rect(222, 76, 180, 40),
+        gui_app.Rect(424, 76, 180, 40),
+        gui_app.Rect(626, 76, 180, 40),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -342,11 +370,17 @@ class _FakeTk:
         self.frames: list[_FakeFrame] = []
         self.labels: list[_FakeLabel] = []
         self.checkbuttons: list[_FakeCheckbutton] = []
+        self.toplevels: list[_FakeToplevel] = []
 
     def Frame(self, parent, **options) -> _FakeFrame:
         frame = _FakeFrame(parent, **options)
         self.frames.append(frame)
         return frame
+
+    def Toplevel(self, parent) -> _FakeToplevel:
+        toplevel = _FakeToplevel(parent)
+        self.toplevels.append(toplevel)
+        return toplevel
 
     def Label(self, parent, **options) -> _FakeLabel:
         label = _FakeLabel(parent, **options)
@@ -373,6 +407,58 @@ class _FakeRoot:
         self.protocol_calls.append(args)
 
 
+class _FakeToplevel:
+    """Records the Extra form's lifecycle without creating a real Tk window."""
+
+    def __init__(self, parent) -> None:
+        self.parent = parent
+        self.title_calls: list[str] = []
+        self.geometry_calls: list[str] = []
+        self.resizable_calls: list[tuple[bool, bool]] = []
+        self.protocol_calls: list[tuple] = []
+        self.options: dict = {}
+        self.deiconify_calls = 0
+        self.lift_calls = 0
+        self.focus_calls = 0
+        self.withdraw_calls = 0
+        self.destroyed = False
+        self.exists = True
+
+    def title(self, value: str) -> None:
+        self.title_calls.append(value)
+
+    def geometry(self, value: str) -> None:
+        self.geometry_calls.append(value)
+
+    def resizable(self, width: bool, height: bool) -> None:
+        self.resizable_calls.append((width, height))
+
+    def configure(self, **options) -> None:
+        self.options.update(options)
+
+    def protocol(self, *args) -> None:
+        self.protocol_calls.append(args)
+
+    def deiconify(self) -> None:
+        self.deiconify_calls += 1
+
+    def lift(self) -> None:
+        self.lift_calls += 1
+
+    def focus_force(self) -> None:
+        self.focus_calls += 1
+
+    def withdraw(self) -> None:
+        self.withdraw_calls += 1
+
+    def destroy(self) -> None:
+        self.destroyed = True
+        self.exists = False
+
+    def winfo_exists(self) -> bool:
+        return self.exists
+
+
 class _RecordedWidget:
     def __init__(self, master, **options) -> None:
         self.master = master
@@ -382,9 +468,13 @@ class _RecordedWidget:
         self.selected = False
         self.value: object = None
         self._value = options.get("value", 0)
+        self.bindings: list[tuple] = []
 
     def place(self, **options) -> None:
         self.placed = options
+
+    def bind(self, sequence, func=None, add=None) -> None:
+        self.bindings.append((sequence, func, add))
 
     def pack(self, **options) -> None:  # pragma: no cover - not used by _build
         pass
@@ -450,6 +540,9 @@ class _FakeWidgets:
 def headless_build(monkeypatch):
     fake_widgets = _FakeWidgets()
     monkeypatch.setattr(gui_app, "widgets", fake_widgets)
+    # The Extra form's Toplevel is a stand-in with no screen of its own, so pin
+    # the work area to keep its placement arithmetic deterministic.
+    monkeypatch.setattr(gui_app, "work_area", lambda root=None: (0, 0, 1920, 1040))
 
     window = gui_app.HelperWindow.__new__(gui_app.HelperWindow)
     window.tk = _FakeTk()
@@ -457,6 +550,7 @@ def headless_build(monkeypatch):
     window.palette = theme.DARK
     window._startup_var = _FakeBooleanVar(value=False)
     window._reapply_var = _FakeBooleanVar(value=True)
+    window._start_value = C.CUSTOM_START_MIN
     window._elevated_state = lambda: False
     window._helper_state = lambda: False
     window._build()
@@ -464,22 +558,32 @@ def headless_build(monkeypatch):
     return window, window.tk, fake_widgets
 
 
-def test_build_creates_the_panel_stack_in_order(headless_build):
+@pytest.fixture
+def extra_build(headless_build):
+    """A headless window whose Extra form was opened through the real path."""
+    window, fake_tk, fake_widgets = headless_build
+    window._open_extra()
+    return window, fake_tk, fake_widgets, window._extra_window
+
+
+def test_build_creates_the_compact_panel_stack_in_order(headless_build):
     window, fake_tk, _widgets = headless_build
 
-    outer, *panels = fake_tk.frames[:8]
+    outer, *rest = fake_tk.frames
+    panels, elevate = rest[:-1], rest[-1]
     assert outer.options["padx"] == 11
     assert outer.options["pady"] == 11
     assert outer.options["bg"] == theme.DARK.form_back
     assert outer.packed is not None
 
-    assert [panel.options["height"] for panel in panels] == [
-        208, 208, 160, 50, 50, 50, 88
-    ]
+    assert [panel.options["height"] for panel in panels] == [208, 144, 112, 88]
     assert all(panel.options["width"] == 827 for panel in panels)
     assert all(panel.packed == {"fill": "x"} for panel in panels)
     assert all(panel.propagate is False for panel in panels)
     assert list(window._panels) == [name for name, _ in gui_app.PANEL_STACK]
+    # The elevation banner's frame exists but stays un-packed until needed.
+    assert elevate is window._elevate_frame
+    assert elevate.packed is None
 
 
 def test_build_places_the_three_section_headers_exactly(headless_build):
@@ -498,8 +602,8 @@ def test_build_places_the_three_section_headers_exactly(headless_build):
     ]
     assert [h.placed for h in headers] == [
         {"x": 20, "y": 20, "width": 787, "height": 40},
-        {"x": 20, "y": 20, "width": 787, "height": 40},
-        {"x": 20, "y": 15, "width": 787, "height": 44},
+        {"x": 20, "y": 16, "width": 787, "height": 40},
+        {"x": 20, "y": 12, "width": 787, "height": 44},
     ]
     # A header with no reading yet says "—" rather than inventing a value.
     assert all(h.value == "—" for h in headers)
@@ -538,7 +642,7 @@ def test_build_creates_five_charge_tiles_in_spec_order(headless_build):
         "Custom",
     ]
     assert [(b.options["width"], b.options["height"]) for b in buttons] == [
-        (149, 120)
+        (149, 64)
     ] * 5
     assert [b.placed for b in buttons] == [
         {"x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height}
@@ -546,8 +650,97 @@ def test_build_creates_five_charge_tiles_in_spec_order(headless_build):
     ]
 
 
-def test_build_startup_row_has_both_saved_setting_toggles(headless_build):
-    window, fake_tk, _widgets = headless_build
+def test_build_battery_panel_has_one_slider_the_100_percent_button_and_the_start_stepper(
+    headless_build,
+):
+    window, _fake_tk, fake_widgets = headless_build
+
+    sliders = fake_widgets.of_kind("Slider")
+    assert len(sliders) == 1, "the compact battery panel has one slider row"
+    assert (sliders[0].options["from_"], sliders[0].options["to"]) == (
+        C.CUSTOM_STOP_MIN,
+        C.CUSTOM_STOP_MAX,
+    )
+    assert sliders[0].placed == {"x": 20, "y": 56, "width": 707, "height": 36}
+    assert window._stop_slider is sliders[0]
+
+    full = fake_widgets.by_text("100 %")
+    assert full.placed == {"x": 728, "y": 58, "width": 73, "height": 32}
+    assert full.options["command"] == window._on_charge_full
+    assert window._battery_full_button is full
+
+    start = fake_widgets.by_text("Start 50 %")
+    assert start.placed == {"x": 728, "y": 92, "width": 73, "height": 18}
+    assert start.options["width"] == 73
+    assert start.options["height"] == 18
+    assert start.options["command"] == window._on_start_bump
+    assert window._start_button is start
+    # Only Custom mode may take input; the build starts disabled.
+    assert start.enabled is False
+
+    # The slider commits on release (one write per drag), not per pixel.
+    assert sliders[0].bindings == [
+        ("<ButtonRelease-1>", window._on_stop_slider_release, "+")
+    ]
+
+
+def test_build_footer_has_four_buttons_and_the_shared_status_strip(headless_build):
+    window, _fake_tk, fake_widgets = headless_build
+
+    captions = ["Reset to default", "Apply saved", "Extra…", "Quit"]
+    buttons = [fake_widgets.by_text(caption) for caption in captions]
+    assert list(window._footer_buttons) == captions
+    assert [b.placed for b in buttons] == [
+        {"x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height}
+        for rect in gui_app.footer_button_rects()
+    ]
+    assert [(b.options["width"], b.options["height"]) for b in buttons] == [
+        (196, 48)
+    ] * 4
+    commands = [button.options["command"] for button in buttons]
+    assert commands[0] == window._on_reset_default
+    assert commands[1] == window._on_apply_saved
+    assert commands[2] == window._open_extra
+    assert commands[3] == window._quit
+
+    hints = fake_widgets.of_kind("Hint")
+    assert len(hints) == 1
+    assert hints[0].placed == {"x": 20, "y": 68, "width": 787, "height": 20}
+    # One strip carries both the mode hint and the transient _set_message line.
+    assert window._thermal_hint is hints[0]
+    assert window._message_label is hints[0]
+
+
+def test_build_registers_the_close_protocol(headless_build):
+    window, _fake_tk, _widgets = headless_build
+    # _build leaves the elevation frame un-packed until a probe needs it.
+    assert window._elevate_frame.packed is None
+    assert window.root.protocol_calls == [("WM_DELETE_WINDOW", window._on_close)]
+
+
+# ---------------------------------------------------------------------------
+# Extra window: the second form G-Helper uses for everything that does not fit
+# ---------------------------------------------------------------------------
+def test_open_extra_creates_a_second_849x520_form(extra_build):
+    window, fake_tk, _widgets, extra = extra_build
+
+    assert extra is window._extra_window
+    assert fake_tk.toplevels == [extra]
+    assert extra.title_calls == [gui_app.EXTRA_WINDOW_TITLE]
+    assert extra.geometry_calls == ["849x520+1061+510"]
+    assert extra.resizable_calls == [(False, False)]
+    assert extra.options["bg"] == theme.DARK.form_back
+    assert extra.protocol_calls == [("WM_DELETE_WINDOW", window._hide_extra)]
+    assert extra.deiconify_calls == 1
+    assert extra.focus_calls == 1
+    # Same 11px form padding and flush panel stack as the main window.
+    assert window._extra_outer.options["padx"] == 11
+    assert window._extra_outer.options["pady"] == 11
+    assert list(window._extra_panels) == [name for name, _ in gui_app.EXTRA_PANEL_STACK]
+
+
+def test_extra_form_carries_the_moved_startup_toggles(extra_build):
+    window, fake_tk, _widgets, _extra = extra_build
 
     assert [box.options["text"] for box in fake_tk.checkbuttons] == [
         "Start with Windows",
@@ -561,8 +754,8 @@ def test_build_startup_row_has_both_saved_setting_toggles(headless_build):
     assert startup.options["command"] == window._on_toggle_startup
     assert reapply.options["command"] == window._on_toggle_reapply
     assert [box.placed for box in fake_tk.checkbuttons] == [
-        {"x": 20, "y": 0, "width": 216, "height": 50},
-        {"x": 250, "y": 0, "width": 240, "height": 50},
+        {"x": 20, "y": 76, "width": 216, "height": 50},
+        {"x": 250, "y": 76, "width": 240, "height": 50},
     ]
     # Styled from the window palette, not left as a default light control.
     assert startup.options["bg"] == theme.DARK.form_back
@@ -571,81 +764,35 @@ def test_build_startup_row_has_both_saved_setting_toggles(headless_build):
     assert window._reapply_check is reapply
 
 
-def test_build_battery_panel_sliders_and_buttons(headless_build):
-    window, _fake_tk, fake_widgets = headless_build
+def test_extra_form_carries_the_moved_diagnostics_buttons(extra_build):
+    window, _fake_tk, fake_widgets, _extra = extra_build
 
-    sliders = fake_widgets.of_kind("Slider")
-    assert [s.options["from_"] for s in sliders] == [
-        C.CUSTOM_STOP_MIN,
-        C.CUSTOM_START_MIN,
+    captions = ["Doctor", "Diagnose WMI", "BIOS pwd", "Check for updates"]
+    buttons = [fake_widgets.by_text(caption) for caption in captions]
+    assert list(window._extra_buttons) == captions
+    assert [b.placed for b in buttons] == [
+        {"x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height}
+        for rect in gui_app.extra_tool_button_rects()
     ]
-    assert [s.options["to"] for s in sliders] == [
-        C.CUSTOM_STOP_MAX,
-        C.CUSTOM_START_MAX,
-    ]
-    assert [s.placed for s in sliders] == [
-        {"x": 20, "y": 60, "width": 707, "height": 40},
-        {"x": 20, "y": 104, "width": 707, "height": 40},
-    ]
-    assert window._stop_slider is sliders[0]
-    assert window._start_slider is sliders[1]
-
-    full = fake_widgets.by_text("100 %")
-    assert full.placed == {"x": 728, "y": 62, "width": 73, "height": 36}
-
-    apply_button = fake_widgets.by_text("Apply")
-    assert apply_button.placed == {"x": 728, "y": 104, "width": 73, "height": 36}
-    assert window._apply_charge_button is apply_button
+    assert [(b.options["width"], b.options["height"]) for b in buttons] == [
+        (180, 40)
+    ] * 4
+    assert buttons[0].options["command"] == window._show_doctor
+    assert buttons[1].options["command"] == window._show_diagnosis
+    assert buttons[2].options["command"] == window._on_password_set
+    assert buttons[3].options["command"] == window._on_check_updates
+    # The update check keeps its binding on the moved button.
+    assert window._update_button is window._extra_buttons["Check for updates"]
 
 
-def test_build_version_row_has_the_four_utility_buttons(headless_build):
-    window, fake_tk, fake_widgets = headless_build
+def test_extra_form_carries_the_version_label_and_full_privilege_line(extra_build):
+    window, fake_tk, _widgets, _extra = extra_build
 
     version_labels = [
         label for label in fake_tk.labels if label.options.get("text", "").startswith("v")
     ]
     assert [label.options["text"] for label in version_labels] == [f"v{C.APP_VERSION}"]
-    assert version_labels[0].placed == {"x": 20, "y": 5, "width": 195, "height": 40}
-
-    captions = ["Doctor", "Diagnose", "BIOS pwd", "Updates"]
-    buttons = [fake_widgets.by_text(caption) for caption in captions]
-    assert list(window._version_buttons) == captions
-    assert [b.placed for b in buttons] == [
-        {"x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height}
-        for rect in gui_app.version_button_rects()
-    ]
-    assert [(b.options["width"], b.options["height"]) for b in buttons] == [
-        (140, 40)
-    ] * 4
-    # The update check keeps its binding on the renamed "Updates" button.
-    assert window._update_button is window._version_buttons["Updates"]
-    assert buttons[0].options["command"] == window._show_doctor
-    assert buttons[1].options["command"] == window._show_diagnosis
-    assert buttons[2].options["command"] == window._on_password_set
-    assert buttons[3].options["command"] == window._on_check_updates
-
-
-def test_build_footer_has_three_equal_buttons_and_a_hint_line(headless_build):
-    window, _fake_tk, fake_widgets = headless_build
-
-    # Refresh is not needed (the status poll re-reads every 5 s); its slot is
-    # the restored "Apply saved" action.
-    captions = ["Reset to default", "Apply saved", "Quit"]
-    buttons = [fake_widgets.by_text(caption) for caption in captions]
-    assert list(window._footer_buttons) == captions
-    assert [b.placed for b in buttons] == [
-        {"x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height}
-        for rect in gui_app.footer_button_rects()
-    ]
-
-    hints = fake_widgets.of_kind("Hint")
-    assert len(hints) == 1
-    assert hints[0].placed == {"x": 20, "y": 68, "width": 787, "height": 20}
-    assert window._thermal_hint is hints[0]
-
-
-def test_build_options_row_carries_the_privilege_and_message_lines(headless_build):
-    window, fake_tk, _widgets = headless_build
+    assert version_labels[0].placed == {"x": 20, "y": 20, "width": 195, "height": 40}
 
     privilege_labels = [
         label
@@ -653,20 +800,52 @@ def test_build_options_row_carries_the_privilege_and_message_lines(headless_buil
         if str(label.options.get("text", "")).startswith("administrator:")
     ]
     assert len(privilege_labels) == 1
-    assert privilege_labels[0].placed == {"x": 20, "y": 0, "width": 787, "height": 26}
+    assert privilege_labels[0].placed == {"x": 20, "y": 72, "width": 787, "height": 60}
+    # The full sentence, not the old clipped 26px line.
+    assert "will be refused" in privilege_labels[0].options["text"]
+    assert window._privilege_label is privilege_labels[0]
 
-    message_labels = [
-        label for label in fake_tk.labels if label.options.get("textvariable") is window._message_var
+
+def test_extra_form_has_its_own_three_section_headers(extra_build):
+    _window, _fake_tk, fake_widgets, _extra = extra_build
+
+    headers = fake_widgets.of_kind("PanelHeader")[3:]
+    assert [header.options["title"] for header in headers] == [
+        "Startup",
+        "Diagnostics",
+        "About",
     ]
-    assert len(message_labels) == 1
-    assert message_labels[0].placed == {"x": 20, "y": 26, "width": 787, "height": 24}
+    assert [header.placed for header in headers] == [
+        {"x": 20, "y": 20, "width": 787, "height": 40}
+    ] * 3
 
 
-def test_build_registers_the_close_protocol(headless_build):
-    window, _fake_tk, _widgets = headless_build
-    # _build leaves the elevation frame un-packed until a probe needs it.
-    assert window._elevate_frame.packed is None
-    assert window.root.protocol_calls == [("WM_DELETE_WINDOW", window._on_close)]
+def test_extra_form_is_a_single_instance_and_reopening_focuses_it(headless_build):
+    window, fake_tk, _widgets = headless_build
+
+    window._open_extra()
+    first = window._extra_window
+    window._open_extra()
+
+    assert fake_tk.toplevels == [first]
+    assert window._extra_window is first
+    assert first.deiconify_calls == 2
+    assert first.lift_calls == 2
+    assert first.focus_calls == 2
+    assert window._extra_buttons["Doctor"].placed is not None
+
+
+def test_closing_extra_hides_it_and_reopening_shows_the_same_window(headless_build):
+    window, fake_tk, _widgets = headless_build
+
+    window._open_extra()
+    extra = window._extra_window
+    window._hide_extra()
+    assert extra.withdraw_calls == 1
+
+    window._open_extra()
+    assert fake_tk.toplevels == [extra]
+    assert extra.deiconify_calls == 2
 
 
 # ---------------------------------------------------------------------------
