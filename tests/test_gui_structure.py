@@ -67,15 +67,76 @@ def test_window_is_g_helper_sized_with_a_11px_form_padding():
     assert gui_app.PANEL_WIDTH + 2 * gui_app.FORM_PADDING == gui_app.CLIENT_WIDTH
 
 
-def test_configure_window_applies_the_exact_client_geometry():
+def test_configure_window_applies_the_exact_client_geometry(monkeypatch):
+    # Pin the work area so the assertion is about OUR arithmetic, not this
+    # machine's screen: the window is placed above the tray, bottom right.
+    monkeypatch.setattr(gui_app, "work_area", lambda root=None: (0, 0, 1920, 1040))
     root = _FakeGeometryRoot()
     gui_app.configure_window(root, palette=theme.DARK)
 
     assert root.title_calls == [f"XPS Helper {C.APP_VERSION}"]
-    assert root.geometry_calls == ["849x836"]
+    assert root.geometry_calls == ["849x836+1061+194"]
     assert root.resizable_calls == [(False, False)]
     assert root.minsize_calls == [(849, 836)]
     assert root.bg == theme.DARK.form_back
+
+
+# ---------------------------------------------------------------------------
+# Window placement: bottom-right next to the tray (G-Helper's rule)
+# ---------------------------------------------------------------------------
+def test_window_pops_up_bottom_right_ten_pixels_from_the_edges():
+    """G-Helper: Left = work.Right - 10 - Width, Top = work.Bottom - 10 - Height."""
+    x, y = gui_app.bottom_right_position((0, 0, 1920, 1040), 849, 836)
+    assert (x, y) == (1920 - 10 - 849, 1040 - 10 - 836)
+    assert gui_app.SCREEN_MARGIN == 10
+
+
+def test_a_top_docked_taskbar_flips_the_window_to_the_top_edge():
+    """With the taskbar at the top the tray is up there, so G-Helper anchors top."""
+    x, y = gui_app.bottom_right_position((0, 48, 1920, 1080), 849, 836)
+    assert x == 1920 - 10 - 849
+    assert y == 48 + 10
+
+
+def test_placement_clamps_inside_a_small_work_area():
+    x, y = gui_app.bottom_right_position((0, 0, 800, 600), 849, 836)
+    assert (x, y) == (0, 0)
+
+
+def test_window_geometry_carries_the_position():
+    geometry = gui_app.window_geometry(849, 836)
+    assert geometry.startswith("849x836+")
+    assert geometry.count("+") == 2
+
+
+def test_work_area_falls_back_to_the_whole_screen(monkeypatch):
+    """SPI_GETWORKAREA is Windows-only; elsewhere we must still get a rectangle."""
+    monkeypatch.setattr(gui_app.sys, "platform", "linux")
+
+    class Root:
+        @staticmethod
+        def winfo_screenwidth():
+            return 1600
+
+        @staticmethod
+        def winfo_screenheight():
+            return 900
+
+    assert gui_app.work_area(Root()) == (0, 0, 1600, 900)
+
+
+def test_elevation_banner_keeps_the_window_above_the_tray(monkeypatch):
+    """Growing for the banner must not push the window off the bottom edge."""
+    monkeypatch.setattr(gui_app, "work_area", lambda root=None: (0, 0, 1920, 1040))
+    window = gui_app.HelperWindow.__new__(gui_app.HelperWindow)
+    window.root = None
+    window._banner_shown = False
+    normal = window._window_geometry()
+    window._banner_shown = True
+    grown = window._window_geometry()
+    assert normal == "849x836+1061+194"
+    assert grown == f"849x{gui_app.CLIENT_HEIGHT + gui_app.ELEVATION_BANNER_HEIGHT}+1061" \
+        f"+{1040 - 10 - (gui_app.CLIENT_HEIGHT + gui_app.ELEVATION_BANNER_HEIGHT)}"
 
 
 def test_unset_theme_uses_the_specs_dark_palette(monkeypatch):

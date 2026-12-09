@@ -289,10 +289,95 @@ def configure_window(root, *, palette) -> None:
     Split out so the exact numbers can be asserted in a display-free test.
     """
     root.title(WINDOW_TITLE)
-    root.geometry(f"{CLIENT_WIDTH}x{CLIENT_HEIGHT}")
+    root.geometry(window_geometry(CLIENT_WIDTH, CLIENT_HEIGHT, root))
     root.resizable(False, False)
     root.minsize(CLIENT_WIDTH, CLIENT_HEIGHT)
     root.configure(bg=palette.form_back)
+
+
+# ---------------------------------------------------------------------------
+# Window placement: bottom-right, next to the tray, as G-Helper does
+# ---------------------------------------------------------------------------
+# G-Helper's ``Program.SettingsToggle`` positions the window with:
+#
+#     Left = screen.WorkingArea.Right - 10 - Width
+#     Top  = IsTaskbarTop() ? screen.WorkingArea.Top + 10
+#                           : screen.WorkingArea.Bottom - 10 - Height
+#
+# so it appears just above the notification area, 10 px from the edges. When the
+# taskbar is docked at the top the tray is up there too, so the window flips to the
+# top edge instead. The work area (not the screen) is used because it already
+# excludes the taskbar.
+
+#: Distance from the working-area edges, in G-Helper's units.
+SCREEN_MARGIN = 10
+
+
+def bottom_right_position(
+    rect: tuple[int, int, int, int],
+    width: int,
+    height: int,
+    margin: int = SCREEN_MARGIN,
+) -> tuple[int, int]:
+    """Top-left corner for a window that pops up next to the tray.
+
+    ``rect`` is the work area as ``(left, top, right, bottom)``. Pure so the
+    arithmetic -- including the taskbar-at-the-top flip -- is testable without a
+    display.
+    """
+    left, top, right, bottom = rect
+    x = right - margin - width
+    # A work area whose top edge is pushed down means the taskbar is docked at the
+    # top, and that is where the tray lives, so anchor to the top edge instead.
+    taskbar_at_top = top > 0
+    y = top + margin if taskbar_at_top else bottom - margin - height
+    return max(left, x), max(top, y)
+
+
+def work_area(root=None) -> tuple[int, int, int, int]:
+    """The usable desktop rectangle as ``(left, top, right, bottom)``.
+
+    On Windows this is ``SPI_GETWORKAREA``, which already excludes the taskbar in
+    any dock position. Everywhere else -- and if the query fails -- the full
+    primary screen is used so the window still lands in a sane place.
+    """
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            rect = wintypes.RECT()
+            SPI_GETWORKAREA = 0x0030
+            ok = ctypes.windll.user32.SystemParametersInfoW(
+                SPI_GETWORKAREA, 0, ctypes.byref(rect), 0
+            )
+            if ok:
+                return (rect.left, rect.top, rect.right, rect.bottom)
+        except Exception:  # noqa: BLE001 - fall back to the full screen
+            pass
+
+    width = height = 0
+    if root is not None:
+        try:
+            width = int(root.winfo_screenwidth())
+            height = int(root.winfo_screenheight())
+        except Exception:  # noqa: BLE001
+            width = height = 0
+    if width <= 0 or height <= 0:
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            width, height = int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
+        except Exception:  # noqa: BLE001
+            width, height = 1920, 1080
+    return (0, 0, width, height)
+
+
+def window_geometry(width: int, height: int, root=None) -> str:
+    """Tk geometry string placing the window at the tray, bottom right."""
+    x, y = bottom_right_position(work_area(root), width, height)
+    return f"{width}x{height}+{x}+{y}"
 
 
 #: The ported window is dark unless the user explicitly chose another theme:
@@ -511,6 +596,10 @@ class HelperWindow:
         self._refresh_handle = None
         self._busy = False
         self._photo = None
+        # Whether the conditional elevation banner has grown the window; the
+        # placement helper needs the current height to keep the window above the
+        # tray after it grows.
+        self._banner_shown = False
         # Whether the thermal mode has been read at least once, and how many status
         # polls have happened since the last read. The read is a multi-second WMI
         # round trip, so it is refreshed every THERMAL_MODE_REFRESH_POLLS polls
@@ -952,17 +1041,26 @@ class HelperWindow:
     def _grow_window_for_banner(self) -> None:
         """Make room for the conditional elevation banner.
 
-        The ported layout is exactly 786px tall, so clipping the banner would
+        The ported layout is exactly 836px tall, so clipping the banner would
         silently remove the only way to fix a firmware access-denied state. Only
-        the abnormal case grows the window.
+        the abnormal case grows the window, and it is re-placed afterwards so it
+        keeps sitting above the tray rather than growing off the bottom edge.
         """
         root = getattr(self, "root", None)
         if root is None:
             return
+        self._banner_shown = True
         try:
-            root.geometry(f"{CLIENT_WIDTH}x{CLIENT_HEIGHT + ELEVATION_BANNER_HEIGHT}")
+            root.geometry(self._window_geometry())
         except Exception:  # noqa: BLE001 - window may be closing
             pass
+
+    def _window_geometry(self) -> str:
+        """Geometry string for the current window size, anchored to the tray."""
+        height = CLIENT_HEIGHT
+        if getattr(self, "_banner_shown", False):
+            height += ELEVATION_BANNER_HEIGHT
+        return window_geometry(CLIENT_WIDTH, height, getattr(self, "root", None))
 
     def _on_elevate(self) -> None:
         """Re-launch this window raised, then close the current one."""
@@ -2080,7 +2178,14 @@ class HelperWindow:
 
     # -- window lifecycle -------------------------------------------------
     def _show_window(self) -> None:
+        """Pop the window up at the tray, like G-Helper's tray toggle.
+
+        Re-placed on every show rather than only at startup: the taskbar can move,
+        the resolution can change, and a window restored from a hidden state should
+        reappear in the same corner instead of wherever it was dragged.
+        """
         try:
+            self.root.geometry(self._window_geometry())
             self.root.deiconify()
             self.root.lift()
             self.root.focus_force()

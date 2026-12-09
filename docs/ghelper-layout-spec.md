@@ -48,6 +48,25 @@ Panels are stacked top-down, each 827 wide, in this order and height:
 
 Verified on real Tk: client 849 × 836 and every panel at exactly the y above.
 
+## Window placement
+
+G-Helper does not centre its window; it docks it beside the notification area.
+From Program.SettingsToggle and SettingsForm_Resize:
+
+`
+Left = screen.WorkingArea.Right - 10 - Width
+Top  = IsTaskbarTop() ? screen.WorkingArea.Top + 10
+                      : screen.WorkingArea.Bottom - 10 - Height
+`
+
+So: **10 px from the right edge, 10 px above the working-area bottom** (the work
+area already excludes the taskbar, so this is 10 px above the taskbar). A top-docked
+taskbar moves the tray to the top edge, and the window flips there too.
+
+The working area comes from SPI_GETWORKAREA; off Windows, or if the query fails,
+the full primary screen is used. Placement is recomputed on every show, not only at
+launch, so the window returns to the corner after being hidden to the tray.
+
 ## Section header (used by panels 1, 2, 3)
 
 G-Helper's `panelCPUTitle` / `panelGPUTitle` / `panelBatteryTitle`:

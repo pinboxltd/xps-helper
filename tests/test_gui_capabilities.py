@@ -492,7 +492,7 @@ def test_elevation_banner_is_still_offered_when_there_is_no_route():
 
 
 def test_elevation_banner_grows_the_window_so_it_cannot_be_clipped():
-    """The ported layout is exactly 786px tall; clipping would hide the fix."""
+    """The layout is exactly 836px tall; clipping would hide the fix."""
     from xpshelper.gui import app as gui_app
 
     root = SimpleNamespace(geometry=lambda value: grew.append(value))
@@ -507,11 +507,21 @@ def test_elevation_banner_grows_the_window_so_it_cannot_be_clipped():
         _on_elevate=lambda: None,
         root=root,
     )
+    window._banner_shown = False
     window._maybe_offer_elevation = HelperWindow._maybe_offer_elevation.__get__(window)
     window._grow_window_for_banner = HelperWindow._grow_window_for_banner.__get__(window)
+    window._window_geometry = HelperWindow._window_geometry.__get__(window)
     window._maybe_offer_elevation(Capabilities())
 
-    assert grew == [f"{gui_app.CLIENT_WIDTH}x{gui_app.CLIENT_HEIGHT + gui_app.ELEVATION_BANNER_HEIGHT}"]
+    # The banner grows the window, and the grown window is still anchored to the
+    # tray: same width, taller, and positioned with a y offset rather than a bare
+    # size string.
+    assert window._banner_shown is True
+    assert len(grew) == 1
+    geometry = grew[0]
+    assert geometry.startswith(
+        f"{gui_app.CLIENT_WIDTH}x{gui_app.CLIENT_HEIGHT + gui_app.ELEVATION_BANNER_HEIGHT}+"
+    ), geometry
 
 
 # ---------------------------------------------------------------------------

@@ -36,6 +36,44 @@ refusing when a shell is attached, refusing when a process cannot be inspected, 
 case-insensitive name comparison, and that a source run never touches the console.
 # Changelog
 
+## v0.9.1
+
+### The window now pops up at the bottom right, next to the tray
+
+G-Helper's window does not sit in the middle of the screen; it appears anchored to
+the notification area. This ports that placement rule, taken from
+`Program.SettingsToggle` and `SettingsForm_Resize`:
+
+```
+Left = screen.WorkingArea.Right - 10 - Width
+Top  = IsTaskbarTop() ? screen.WorkingArea.Top + 10
+                      : screen.WorkingArea.Bottom - 10 - Height
+```
+
+So the window sits **10 px from the right edge and 10 px above the working-area
+bottom** — which is 10 px above the taskbar, because the work area already excludes
+it. When the taskbar is docked at the top, the tray is up there too, so the window
+flips to the top edge, exactly as G-Helper does.
+
+Verified on this machine: screen 1707 × 1067 with a 48 px bottom taskbar, work area
+1707 × 1019, window at `849x836+848+173` — a 10 px right gap and a 58 px bottom gap
+(10 margin + 48 taskbar).
+
+Placement is recomputed every time the window is shown, not just at startup, so it
+reappears in the corner after being hidden to the tray, and follows a moved taskbar
+or a resolution change. The conditional elevation banner still grows the window and
+is re-placed afterwards, so it cannot grow off the bottom of the screen.
+
+Closing the window already hid it to the tray rather than quitting, and the tray
+icon already re-showed it; both now bring it back to the same corner.
+
+### Tests
+
+**810 passed**, 6 skipped. New tests pin the corner arithmetic, the top-taskbar
+flip, clamping on a work area smaller than the window, the Windows-only work-area
+query with a full-screen fallback, and that the banner growth keeps the window
+anchored rather than pushing it off the bottom edge.
+
 ## v0.9.0
 
 ### The window is now G-Helper's layout, measured rather than imitated
