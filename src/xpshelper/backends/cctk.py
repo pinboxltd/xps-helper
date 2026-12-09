@@ -40,6 +40,7 @@ from ..model import (
     parse_charge_mode_list,
     parse_profile_list,
 )
+from ..procutil import hidden_process_kwargs
 
 log = logging.getLogger(__name__)
 
@@ -70,7 +71,9 @@ def default_runner(argv: Sequence[str], timeout: int) -> CctkResult:
     """Run cctk as a subprocess.
 
     Uses an argv list with ``shell=False``: the BIOS password is passed as its
-    own argument, so it is never re-parsed by a shell.
+    own argument, so it is never re-parsed by a shell. ``cctk`` is a console
+    program too, so without ``hidden_process_kwargs`` every read and write from
+    the windowed app would allocate a console window for it.
     """
     log.debug("running: %s", " ".join(argv))
     try:
@@ -80,6 +83,7 @@ def default_runner(argv: Sequence[str], timeout: int) -> CctkResult:
             text=True,
             timeout=timeout,
             errors="replace",
+            **hidden_process_kwargs(),
         )
     except FileNotFoundError as exc:
         raise BackendUnavailableError(f"Could not execute {argv[0]!r}: {exc}") from exc

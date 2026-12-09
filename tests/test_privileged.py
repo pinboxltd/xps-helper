@@ -138,6 +138,74 @@ def test_helper_command_is_absolute_and_has_no_user_input():
     assert command[1:] == ["-m", "xpshelper.elevated_run"]
 
 
+# ---------------------------------------------------------------------------
+# The helper interpreter must not allocate a console window
+# ---------------------------------------------------------------------------
+# ``python.exe`` is a console program, so every launch of the scheduled task made
+# Windows allocate a black console window. The sibling ``pythonw.exe`` is the same
+# interpreter with no console subsystem, so no window is ever created -- there is
+# nothing left to hide after the fact.
+def test_helper_command_uses_pythonw_when_it_exists(tmp_path, monkeypatch):
+    interp = tmp_path / "python.exe"
+    interp.write_bytes(b"MZ")
+    windowless = tmp_path / "pythonw.exe"
+    windowless.write_bytes(b"MZ")
+
+    monkeypatch.setattr(priv.sys, "executable", str(interp), raising=False)
+    monkeypatch.delattr(priv.sys, "frozen", raising=False)
+
+    command = priv.helper_command()
+    assert Path(command[0]).name == "pythonw.exe", command
+    assert command[1:] == ["-m", "xpshelper.elevated_run"]
+
+
+def test_helper_command_falls_back_to_python_exe_without_a_windowless_sibling(
+    tmp_path, monkeypatch
+):
+    """An unusual interpreter layout must still produce a runnable command."""
+    interp = tmp_path / "python.exe"
+    interp.write_bytes(b"MZ")
+
+    monkeypatch.setattr(priv.sys, "executable", str(interp), raising=False)
+    monkeypatch.delattr(priv.sys, "frozen", raising=False)
+
+    assert Path(priv.helper_command()[0]).name == "python.exe"
+
+
+def test_frozen_helper_command_reruns_its_own_executable(tmp_path, monkeypatch):
+    """A frozen build has no sibling interpreter; the exe is the app itself.
+
+    The action is ``<exe> -m xpshelper.elevated_run``, which the packaged entry
+    point understands (see packaging/entry_app.py). A stray sibling
+    ``pythonw.exe`` must not be picked up: it would not know the app's modules.
+    """
+    exe = tmp_path / "xps-helper.exe"
+    exe.write_bytes(b"MZ")
+    (tmp_path / "pythonw.exe").write_bytes(b"MZ")
+
+    monkeypatch.setattr(priv.sys, "executable", str(exe), raising=False)
+    monkeypatch.setattr(priv.sys, "frozen", True, raising=False)
+
+    command = priv.helper_command()
+    assert Path(command[0]).name == "xps-helper.exe", command
+    assert command[1:] == ["-m", "xpshelper.elevated_run"]
+
+
+def test_install_script_registers_the_windowless_interpreter(tmp_path, monkeypatch):
+    """Reinstalling must write the new (windowless) action into the task."""
+    interp = tmp_path / "python.exe"
+    interp.write_bytes(b"MZ")
+    (tmp_path / "pythonw.exe").write_bytes(b"MZ")
+
+    monkeypatch.setattr(priv.sys, "executable", str(interp), raising=False)
+    monkeypatch.delattr(priv.sys, "frozen", raising=False)
+
+    script = priv.install_script()
+    assert "pythonw.exe" in script
+    assert "-m xpshelper.elevated_run" in script
+
+
+
 def test_install_script_registers_at_highest_run_level():
     script = priv.install_script()
     assert "Register-ScheduledTask" in script

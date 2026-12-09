@@ -157,3 +157,50 @@ def test_show_hide_uses_sw_hide():
     """SW_HIDE is 0; using another value would minimise or restore instead."""
     source = ENTRY.read_text(encoding="utf-8")
     assert "ShowWindow(window, 0)" in source
+
+
+# ---------------------------------------------------------------------------
+# The scheduled task's entry path in a frozen build
+# ---------------------------------------------------------------------------
+def test_frozen_entry_point_dispatches_the_privileged_child(monkeypatch):
+    """The task action is ``<exe> -m xpshelper.elevated_run [request]``.
+
+    A frozen exe has no ``-m`` of its own, so the entry point has to recognise
+    that form and hand the remaining arguments to the elevated runner. This is
+    the path the scheduled task uses after the helper is reinstalled with the
+    windowless action.
+    """
+    module = _load_entry_app()
+    from xpshelper import elevated_run
+
+    calls: list = []
+    monkeypatch.setattr(elevated_run, "main", lambda args: calls.append(args) or 0)
+    monkeypatch.setattr(
+        sys, "argv", ["xps-helper.exe", "-m", "xpshelper.elevated_run", "req.json"]
+    )
+
+    assert module.main() == 0
+    assert calls == [["req.json"]]
+
+
+def test_elevated_child_path_leaves_console_hiding_to_the_child(monkeypatch):
+    """Hiding here would be a guess about a console we did not create.
+
+    The entry point used to call ``_hide_own_console`` only for the no-argument
+    window path, and that must stay true: a CLI launch (and the privileged child)
+    can be sharing the user's terminal, and blanking it would be much worse than
+    a stray window. The elevated runner does its own ownership-guarded hiding.
+    """
+    module = _load_entry_app()
+    from xpshelper import elevated_run
+
+    hidden: list = []
+    monkeypatch.setattr(module, "_hide_own_console", lambda: hidden.append(True))
+    monkeypatch.setattr(elevated_run, "main", lambda args: 0)
+    monkeypatch.setattr(
+        sys, "argv", ["xps-helper.exe", "-m", "xpshelper.elevated_run", "req.json"]
+    )
+
+    assert module.main() == 0
+    assert hidden == []
+

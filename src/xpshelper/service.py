@@ -14,6 +14,8 @@ import logging
 import os
 import sys
 import tempfile
+import threading
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,6 +33,17 @@ from .model import (
 from . import platform as platform_info
 
 log = logging.getLogger(__name__)
+
+#: How long a charge-configuration read is reused before a background refresh.
+#:
+#: The privileged-helper round trip costs about 12 s on the test laptop, so it
+#: cannot be paid on every status poll (the GUI polled every 5 s, which meant it
+#: was effectively always busy -- the cause of the "click does nothing" lag).
+#: The value only changes when this app writes it (``set_charge`` refreshes the
+#: cache immediately) or when the user changes it in the BIOS, so a minute of
+#: staleness is a good trade for a responsive UI. An explicit force is available
+#: through :meth:`XpsHelper.refresh_charge`.
+CHARGE_CACHE_TTL_SECONDS = 60.0
 
 
 @dataclass
@@ -231,6 +244,15 @@ class XpsHelper:
         self._capabilities = None
         self.model = platform_info.system_model()
         self._is_dell = platform_info.is_dell()
+        # Charge-read cache. "known" distinguishes "not read yet" from "read and
+        # found unreadable": an unreadable result is cached too, so a broken
+        # helper cannot cost a 12 s round trip on every poll.
+        self._charge_cache: ChargeConfig | None = None
+        self._charge_cache_known = False
+        self._charge_cached_at = 0.0
+        self._charge_cache_ttl = CHARGE_CACHE_TTL_SECONDS
+        self._charge_refreshing = False
+        self._charge_lock = threading.Lock()
         self._seed_mock()
 
     def _seed_mock(self) -> None:
@@ -249,7 +271,14 @@ class XpsHelper:
 
     # -- capabilities -----------------------------------------------------
     def capabilities(self, *, refresh: bool = False):
-        """Capability report, probing the hardware on first use."""
+        """Capability report, probing the hardware on first use.
+
+        A probe enumerates every BIOS attribute and discovers telemetry
+        providers, which took about 14 s on the test laptop. ``refresh=True`` is
+        therefore the *only* way to re-probe: callers on a poll path (the GUI
+        status timer among them) must read :meth:`cached_capabilities` instead
+        and let an explicit startup or user action pay for the probe once.
+        """
         if self._capabilities is None or refresh:
             self._capabilities = probe_capabilities(self.control, self.telemetry)
             if self._is_dell is not None:
@@ -271,6 +300,18 @@ class XpsHelper:
 
     # -- reads ------------------------------------------------------------
     def status(self, *, refresh_caps: bool = False) -> SystemStatus:
+        """Assemble a status snapshot from caches, with no periodic probe.
+
+        This is the GUI's poll path and it must stay cheap: the WMI snapshot is
+        re-read (at most one subprocess, often none), the charge configuration
+        comes from a TTL cache, and capabilities are reused from the last probe.
+        A probe costs about 14 s on the test laptop, so it runs at most once
+        here -- on the very first status, so `xps-helper status` and the GUI's
+        first frame still have their capability report -- and never again unless
+        a caller explicitly asks with ``refresh_caps=True``. Periodic callers
+        must leave that flag alone (and may call :meth:`capabilities` in a
+        background thread at startup).
+        """
         # Invalidate any cached WMI snapshot so the caller sees current values.
         if hasattr(self.telemetry, "invalidate"):
             try:
@@ -280,16 +321,21 @@ class XpsHelper:
         status = collect_status(
             self.control,
             self.telemetry,
-            capabilities=self.capabilities(refresh=refresh_caps),
+            capabilities=(
+                self.capabilities(refresh=True)
+                if refresh_caps
+                else self._status_capabilities()
+            ),
             model=self.model,
             is_dell=self._is_dell,
         )
         # The charge attribute can only be read elevated on this model, so an
         # unelevated process gets None and the panel showed "unavailable" even
         # though the installed helper can read it fine. Fill it in through the
-        # helper rather than leaving a blank row the user cannot explain.
-        if status.charge is None and self._should_use_helper():
-            charge = self._read_charge_via_helper()
+        # helper rather than leaving a blank row the user cannot explain -- but
+        # from a TTL cache, because that round trip costs about 12 s.
+        if status.charge is None:
+            charge = self._charge_for_status()
             if charge is not None:
                 status.charge = charge
                 status.warnings = [
@@ -299,18 +345,135 @@ class XpsHelper:
                 ]
         return status
 
-    def _read_charge_via_helper(self) -> "ChargeConfig | None":
+    def _status_capabilities(self):
+        """Cached capabilities, probing once on the first ever status call.
+
+        The one-off probe exists because both the CLI's ``status`` command and
+        the GUI's initial frame expect a capability report, and neither has
+        another hook that could fill it in first. Everything after that first
+        call is cache-only; periodic polls never re-probe.
+        """
+        cached = self.cached_capabilities()
+        if cached is not None:
+            return cached
+        return self.capabilities()
+
+    # -- charge read cache --------------------------------------------------
+    def _now(self) -> float:
+        """Monotonic clock. A method so tests can advance it deterministically."""
+        return time.monotonic()
+
+    def _store_charge(self, charge: ChargeConfig | None) -> None:
+        """Record a charge read (including a failed one) and its timestamp."""
+        with self._charge_lock:
+            self._charge_cache = charge
+            self._charge_cache_known = True
+            self._charge_cached_at = self._now()
+            self._charge_refreshing = False
+
+    def _charge_for_status(self) -> ChargeConfig | None:
+        """Charge configuration for the status panel, from the TTL cache.
+
+        * fresh cache: returned without any helper round trip;
+        * expired cache: the last known value is returned immediately and a
+          background refresh is started, so a poll is never held for ~12 s;
+        * no cache yet (startup): read synchronously once, so the first status
+          already shows the real setting;
+        * unreadable: cached as ``None`` for one TTL, keeping the honest
+          "unavailable" result without hammering the helper every poll.
+        """
+        with self._charge_lock:
+            known = self._charge_cache_known
+            age = self._now() - self._charge_cached_at
+            cached = self._charge_cache
+            refreshing = self._charge_refreshing
+        if known:
+            if age < self._charge_cache_ttl:
+                return cached
+            # Stale: keep showing the last verified value while a background
+            # read runs. A poll must never be held for the helper round trip,
+            # and a transient helper failure must not blank a known value.
+            if not refreshing and self._should_use_helper():
+                self._start_charge_refresh()
+            return cached
+        if not self._should_use_helper():
+            return None
+        charge = self._read_charge_via_helper()
+        self._store_charge(charge)
+        return charge
+
+    def _start_charge_refresh(self) -> None:
+        """Refresh the charge cache without blocking the caller."""
+        with self._charge_lock:
+            if self._charge_refreshing:
+                return
+            self._charge_refreshing = True
+        thread = threading.Thread(
+            target=self._refresh_charge_in_background,
+            name="xpshelper-charge",
+            daemon=True,
+        )
+        thread.start()
+
+    def _refresh_charge_in_background(self) -> None:
+        try:
+            # Zero lock wait: if a user action holds the helper, drop this poll's
+            # refresh instead of queueing a 12 s read ahead of it.
+            charge = self._read_charge_via_helper(lock_wait=0.0)
+        except Exception as exc:  # noqa: BLE001 - background work must not raise
+            log.debug("background charge read failed: %s", exc)
+            charge = None
+        if charge is not None:
+            self._store_charge(charge)
+        else:
+            # Do not erase a known-good value, and do not retry on the next poll.
+            with self._charge_lock:
+                self._charge_refreshing = False
+                self._charge_cached_at = self._now()
+
+    def refresh_charge(self) -> ChargeConfig | None:
+        """Force a fresh charge read now (the GUI's explicit refresh hook).
+
+        Returns the configuration, or ``None`` when it cannot be read. The cache
+        records the attempt either way. Use this after changing the setting
+        outside this process, or when the panel must show the firmware's value
+        without waiting for the TTL.
+        """
+        charge = None
+        try:
+            charge = self.control.read_charge_config()
+        except Exception as exc:  # noqa: BLE001 - a read must never break a caller
+            log.debug("direct charge read failed: %s", exc)
+        if charge is None and self._should_use_helper():
+            charge = self._read_charge_via_helper()
+        self._store_charge(charge)
+        return charge
+
+    def invalidate_charge_cache(self) -> None:
+        """Forget the cached charge configuration; the next status re-reads it."""
+        with self._charge_lock:
+            self._charge_cache_known = False
+            self._charge_cached_at = 0.0
+
+    def _read_charge_via_helper(
+        self, *, lock_wait: float | None = None
+    ) -> "ChargeConfig | None":
         """Read the charge configuration through the privileged helper.
 
         Returns None when the helper cannot supply it; the caller keeps its own
-        "unavailable" result rather than inventing a value.
+        "unavailable" result rather than inventing a value. ``lock_wait`` is the
+        time to wait for the helper's cross-process lock; a background refresh
+        passes 0 so it never queues a sensor read ahead of a user's write.
         """
         import json as _json
 
         from . import privileged as priv
 
         try:
-            result = priv.run_via_helper(priv.self_invocation(["internal-charge-read"]))
+            helper_kwargs = {} if lock_wait is None else {"lock_wait": lock_wait}
+            result = priv.run_via_helper(
+                priv.self_invocation(["internal-charge-read"]), **helper_kwargs
+            )
         except Exception as exc:  # noqa: BLE001 - a read must never break status
             log.debug("charge read through the helper failed: %s", exc)
             return None
@@ -520,6 +683,9 @@ class XpsHelper:
                 self.settings.charge_start = target.start
                 self.settings.charge_stop = target.stop
                 self.store.save(self.settings)
+            # The write was verified by the helper child: the cache can hold the
+            # value without paying for another 12 s read.
+            self._store_charge(target)
             log.info("charge configuration set to %s (via helper)", target.token)
             return target
 
@@ -546,6 +712,8 @@ class XpsHelper:
             self.settings.charge_start = target.start
             self.settings.charge_stop = target.stop
             self.store.save(self.settings)
+        # Verified in-process: keep the status cache coherent with the firmware.
+        self._store_charge(target)
         log.info("charge configuration set to %s", target.token)
         return target
 

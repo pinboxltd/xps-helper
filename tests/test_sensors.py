@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
 import types
 
 import pytest
@@ -683,3 +684,303 @@ def test_status_text_explains_why_health_is_unavailable():
     assert "Generic failure" in text
     assert "SMBIOS Type 22" in text
 
+
+# ---------------------------------------------------------------------------
+# Performance caches: one provider probe, static battery data, native battery
+# fields, and a TTL cache for the elevation-gated DPTF zones.
+#
+# These tests pin the properties that make a warm status() poll cheap; without
+# them it is far too easy to reintroduce a full WMI query (or a helper round
+# trip) on the hot path while everything still *works*.
+# ---------------------------------------------------------------------------
+class _CompletedProc:
+    """Stand-in for subprocess.CompletedProcess."""
+
+    def __init__(self, stdout: str = "", returncode: int = 0, stderr: str = "") -> None:
+        self.stdout = stdout
+        self.returncode = returncode
+        self.stderr = stderr
+
+
+def _windows_backend(monkeypatch, *, native=None) -> WmiTelemetryBackend:
+    """A Windows-looking WMI backend whose reads are all faked.
+
+    ``native`` is the (frozen) result of the native power-status read; the
+    default ``None`` means "native API unavailable", which forces the WMI battery
+    section into the refresh script (the portable fallback).
+    """
+    monkeypatch.setattr(wmi, "sys", types.SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(wmi, "_read_native_power_status", lambda: native)
+    return WmiTelemetryBackend()
+
+
+def _fake_powershell(monkeypatch, outputs) -> list[str]:
+    """Replace PowerShell with a scripted response queue; return run scripts."""
+    scripts: list[str] = []
+    queue = list(outputs)
+
+    def fake_run(argv, **_kwargs):
+        scripts.append(argv[-1])
+        item = queue.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return _CompletedProc(stdout=item)
+
+    monkeypatch.setattr(wmi.subprocess, "run", fake_run)
+    return scripts
+
+
+_BATTERY_ROW = {
+    "Name": "DELL NN6M885",
+    "EstimatedChargeRemaining": 55,
+    "BatteryStatus": 1,
+    "DesignCapacity": 0,
+    "FullChargeCapacity": 0,
+}
+
+
+def test_absent_providers_are_not_queried_after_the_probe(monkeypatch):
+    """A provider that answered nothing once must never be queried again."""
+    backend = _windows_backend(monkeypatch)
+    scripts = _fake_powershell(
+        monkeypatch,
+        [
+            json.dumps(
+                {
+                    "battery": [_BATTERY_ROW],
+                    "battery_full": [{"FullChargedCapacity": 45167}],
+                    "acpi_thermal": [{"CurrentTemperature": 3132}],
+                }
+            ),
+            json.dumps(
+                {
+                    "battery": [_BATTERY_ROW],
+                    "acpi_thermal": [{"CurrentTemperature": 3142}],
+                }
+            ),
+        ],
+    )
+
+    backend.refresh()
+    backend.refresh()
+
+    assert len(scripts) == 2
+    warm = scripts[1]
+    # Absent at probe time: never asked again.
+    for absent in (
+        "DCIM_NumericSensor",
+        "LibreHardwareMonitor",
+        "OpenHardwareMonitor",
+        "EsifDeviceInformation",
+        "BatteryStaticData",
+        "BatteryFullChargedCapacity",
+        "MSSmBios_RawSMBiosTables",
+    ):
+        assert absent not in warm, absent
+    # The provider that did answer is read on every refresh.
+    assert "MSAcpi_ThermalZoneTemperature" in warm
+    assert "Win32_Battery" in warm  # native status unavailable in this test
+
+
+def test_static_battery_data_is_cached_for_the_process_lifetime(monkeypatch):
+    """Design/full capacity are probed once, not on every poll."""
+    backend = _windows_backend(monkeypatch)
+    scripts = _fake_powershell(
+        monkeypatch,
+        [
+            json.dumps(
+                {
+                    "battery": [_BATTERY_ROW],
+                    "battery_static": [{"DesignedCapacity": 50000}],
+                    "battery_full": [{"FullChargedCapacity": 45167}],
+                }
+            ),
+            json.dumps({"battery": [{**_BATTERY_ROW, "EstimatedChargeRemaining": 54}]}),
+        ],
+    )
+
+    backend.refresh()
+    backend.read_battery()  # second refresh, from the warm script
+    warm = scripts[1]
+    assert "BatteryStaticData" not in warm
+    assert "BatteryFullChargedCapacity" not in warm
+    assert "MSSmBios_RawSMBiosTables" not in warm
+
+    # The statics still feed the health calculation after the probe.
+    battery = backend.read_battery()
+    assert battery.design_capacity_mwh == 50000
+    assert battery.full_capacity_mwh == 45167
+    assert battery.health_percent == 90.3
+    assert battery.percent == 54
+
+
+def test_native_power_status_removes_powershell_from_the_poll_path(monkeypatch):
+    """The live percent/AC/charging fields come from the OS, not a subprocess."""
+    native = wmi.NativePowerStatus(percent=78, plugged_in=False, charging=False)
+    backend = _windows_backend(monkeypatch, native=native)
+    scripts = _fake_powershell(
+        monkeypatch,
+        [
+            json.dumps(
+                {
+                    "battery": [_BATTERY_ROW],
+                    "battery_full": [{"FullChargedCapacity": 45167}],
+                }
+            )
+        ],
+    )
+
+    backend.refresh()
+    backend.read_battery()
+    backend.read_battery()
+    backend.read_temperatures()
+
+    # Exactly one PowerShell call: the probe. No live provider answered and the
+    # battery fields are native, so warm refreshes need no subprocess at all.
+    assert len(scripts) == 1
+    battery = backend.read_battery()
+    assert battery.percent == 78  # fresh native value, not the probe's 55
+    assert battery.plugged_in is False
+    assert battery.charging is False
+    assert battery.full_capacity_mwh == 45167  # cached static data survives
+    assert battery.source == "win32"
+
+
+def test_native_power_status_is_still_interpreted_as_a_battery(monkeypatch):
+    native = wmi.NativePowerStatus(percent=90, plugged_in=True, charging=True)
+    backend = _windows_backend(monkeypatch, native=native)
+    _fake_powershell(monkeypatch, [json.dumps({"battery": [_BATTERY_ROW]})])
+
+    battery = backend.read_battery()
+
+    assert battery.percent == 90
+    assert battery.plugged_in is True
+    assert battery.charging is True
+
+
+def test_a_no_battery_machine_never_reports_a_battery(monkeypatch):
+    """BatteryFlag 128 means "no system battery": honest None, not a fake 0%."""
+    native = wmi.NativePowerStatus(
+        percent=None, plugged_in=None, charging=None, has_battery=False
+    )
+    backend = _windows_backend(monkeypatch, native=native)
+    _fake_powershell(monkeypatch, [json.dumps({})])
+
+    assert backend.read_battery() is None
+
+
+def test_probe_failure_is_recorded_and_not_retried_every_poll(monkeypatch):
+    """A hung probe costs its timeout once, not once per poll."""
+    import subprocess as real_subprocess
+
+    backend = _windows_backend(monkeypatch)
+    scripts = _fake_powershell(
+        monkeypatch,
+        [real_subprocess.TimeoutExpired(cmd="powershell", timeout=25)],
+    )
+
+    assert backend.refresh().battery == []
+    assert "timed out" in (backend.last_error or "")
+    assert backend.refresh().battery == []
+    assert len(scripts) == 1, "the failed probe must not be repeated"
+
+
+def test_reset_reprobes_providers(monkeypatch):
+    """An explicit reset (used after an explicit capability refresh) rediscovers."""
+    backend = _windows_backend(monkeypatch)
+    scripts = _fake_powershell(
+        monkeypatch,
+        [json.dumps({"battery": [_BATTERY_ROW]}), json.dumps({"battery": [_BATTERY_ROW]})],
+    )
+
+    backend.refresh()
+    backend.invalidate()
+    assert len(scripts) == 1  # invalidate keeps the provider probe
+    backend.reset()
+    backend.refresh()
+    assert len(scripts) == 2  # reset re-runs the full probe
+
+
+def _esif_backend(monkeypatch):
+    backend = _windows_backend(monkeypatch)
+    monkeypatch.setattr(backend, "_esif_helper_available", lambda: True)
+    clock = [1000.0]
+    monkeypatch.setattr(backend, "_now", lambda: clock[0])
+    calls: list[bool] = []
+
+    def fake_fetch(*, background: bool = False) -> None:
+        calls.append(background)
+        with backend._esif_lock:
+            backend._esif_zones = [{"InstanceName": "z", "Temperature": 55, "Power": 120}]
+            backend._esif_error = None
+            backend._esif_at = backend._now()
+
+    monkeypatch.setattr(backend, "_fetch_esif", fake_fetch)
+    return backend, calls, clock
+
+
+def test_dptf_zones_are_read_once_then_served_from_the_cache(monkeypatch):
+    """The elevation-gated helper read must not happen on every status poll."""
+    backend, calls, clock = _esif_backend(monkeypatch)
+
+    first = backend.read_temperatures()
+    assert [t.celsius for t in first] == [55.0]
+    assert calls == [False], "the first (startup) read is synchronous"
+
+    clock[0] += 5  # still inside the TTL
+    assert [t.celsius for t in backend.read_temperatures()] == [55.0]
+    assert calls == [False]
+
+
+def test_stale_dptf_cache_returns_the_last_value_and_refreshes_in_background(monkeypatch):
+    """An expired cache must never block the poll on the helper round trip."""
+    backend, calls, clock = _esif_backend(monkeypatch)
+    backend.read_temperatures()
+    assert calls == [False]
+
+    release = threading.Event()
+
+    def blocking_fetch(*, background: bool = False) -> None:
+        # Prove the caller did not wait: the background read is held here until
+        # the test says so, after it has already checked the returned value.
+        if background:
+            release.wait(timeout=5)
+        calls.append(background)
+        with backend._esif_lock:
+            backend._esif_zones = [{"InstanceName": "z", "Temperature": 61}]
+            backend._esif_at = backend._now()
+
+    monkeypatch.setattr(backend, "_fetch_esif", blocking_fetch)
+    clock[0] += backend._esif_ttl + 1
+    readings = backend.read_temperatures()
+
+    # The caller gets the previous zones immediately...
+    assert [t.celsius for t in readings] == [55.0]
+    assert calls == [False], "the refresh must not run on the caller's thread"
+
+    # ...and the refresh finishes later on its own thread.
+    release.set()
+    thread = backend._esif_thread
+    assert thread is not None
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert calls == [False, True]
+    assert [t.celsius for t in backend.read_temperatures()] == [61.0]
+
+
+def test_esif_helper_failure_is_cached_not_retried_every_poll(monkeypatch):
+    backend, calls, clock = _esif_backend(monkeypatch)
+    failure = RuntimeError("helper unavailable")
+
+    def fake_fetch(*, background: bool = False) -> None:
+        calls.append(background)
+        with backend._esif_lock:
+            if backend._esif_zones is None:
+                backend._esif_zones = []
+            backend._esif_error = str(failure)
+            backend._esif_at = backend._now()
+
+    monkeypatch.setattr(backend, "_fetch_esif", fake_fetch)
+    assert backend.read_temperatures() == []
+    assert backend.read_temperatures() == []
+    assert calls == [False]

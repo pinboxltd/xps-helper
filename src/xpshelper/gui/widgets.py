@@ -21,7 +21,10 @@ resources. Every icon here is a small neutral vector glyph drawn on the canvas
 Geometry is WinForms device-independent pixels at 100 % DPI, which map 1:1 to tk
 pixels at the default scaling: mode buttons 188 x 120 with the icon above the
 caption, action buttons 163 x 40, the charge-limit slider 707 x 40, and section
-headers 787 x 40 (44 in the battery variant).
+headers 787 x 40 (44 in the battery variant). Every one of those is the roomy
+G-Helper default; the compact 600 x 400 window passes smaller ``width`` /
+``height`` / ``font_px`` / ``icon_px`` values and a 3 px ``radius``, because the
+controls have to shrink with the form rather than keeping their design-time size.
 """
 
 from __future__ import annotations
@@ -417,12 +420,22 @@ def _accent_border(
 # ---------------------------------------------------------------------------
 
 class ModeButton(tk.Canvas):
-    """A flat option tile: 32 px icon above a centred caption.
+    """A flat option tile: an icon above a centred caption.
 
     Stands in for a radio button. G-Helper's performance/charge tables use an
     ``RButton`` with ``TextImageRelation = ImageAboveText`` docked to fill a
     188 x 120 (or ~149 x 120) cell; the *border* carries the selected state,
     which is what makes the window readable at a glance.
+
+    The compact window asks for a 135 x 84 tile with a 20 px glyph, so ``width``,
+    ``height``, ``font_px``, ``icon_px`` and ``radius`` are all parameters; the
+    defaults reproduce the roomy design-time control.
+
+    ``set_pending`` is the instant-feedback state: it is applied the moment a
+    click starts a write and cleared when the write finishes, before the
+    firmware report has had a chance to say which option is actually active.
+    It is deliberately distinct from ``selected`` -- only the firmware report
+    may select a mode.
     """
 
     def __init__(
@@ -437,6 +450,9 @@ class ModeButton(tk.Canvas):
         height: int = 120,
         icon: str = "dot",
         state: str = "normal",
+        font_px: int = theme.FONT_PX,
+        icon_px: int | None = None,
+        radius: int = theme.BUTTON_RADIUS,
     ) -> None:
         self._palette = palette
         self._title = str(title)
@@ -445,11 +461,15 @@ class ModeButton(tk.Canvas):
         self._icon_spec = icon
         self._icon = _resolve_icon(icon, self._title)
         self._selected = False
+        self._pending = False
         self._enabled = str(state).strip().lower() != "disabled"
         self._hover = False
         self._pressed = False
         self._width = int(width)
         self._height = int(height)
+        self._font_px = max(6, int(font_px))
+        self._icon_px = int(icon_px) if icon_px else None
+        self._radius = max(0, int(radius))
 
         super().__init__(
             master,
@@ -475,6 +495,11 @@ class ModeButton(tk.Canvas):
     @selected.setter
     def selected(self, value: bool) -> None:
         self.set_selected(value)
+
+    @property
+    def pending(self) -> bool:
+        """Whether a click on this tile is still waiting for its write."""
+        return self._pending
 
     @property
     def title(self) -> str:
@@ -503,6 +528,26 @@ class ModeButton(tk.Canvas):
             self._selected = selected
             self._redraw()
 
+    def set_pending(self, pending: bool) -> None:
+        """Show that a click has been accepted and its write is on the way.
+
+        Drawn as a tinted fill plus an accent-tinted border and a ``watch``
+        cursor -- visibly different from both the resting and the selected look,
+        so a click never appears to do nothing. A pending tile is always cleared
+        by the write's completion callback, success or failure.
+        """
+        pending = bool(pending) and self._enabled
+        if pending == self._pending:
+            return
+        self._pending = pending
+        try:
+            self.configure(
+                cursor="watch" if pending else ("hand2" if self._enabled else "arrow")
+            )
+        except Exception:  # noqa: BLE001 - a display-less stand-in may lack configure
+            pass
+        self._redraw()
+
     def set_enabled(self, enabled: bool) -> None:
         """Enable/disable; a disabled tile never fires its command."""
         enabled = bool(enabled)
@@ -512,6 +557,7 @@ class ModeButton(tk.Canvas):
         if not enabled:
             self._hover = False
             self._pressed = False
+            self._pending = False
         self.configure(cursor="hand2" if enabled else "arrow")
         self._redraw()
 
@@ -580,28 +626,54 @@ class ModeButton(tk.Canvas):
             base = _hover_fill(base, p, theme.PRESS_SHIFT)
         elif self._hover:
             base = _hover_fill(base, p, theme.HOVER_SHIFT)
-        return base, (self._accent if self._selected else p.border_main)
+        if self._pending and not self._pressed:
+            # A tint of the mode's own accent: enough to read at a glance, not
+            # enough to be mistaken for the selected state.
+            base = _blend(base, self._accent, 0.12)
+        if self._selected:
+            border = self._accent
+        elif self._pending:
+            border = _blend(p.border_main, self._accent, 0.6)
+        else:
+            border = p.border_main
+        return base, border
+
+    def _icon_size(self) -> int:
+        """Glyph size: explicit, else the roomy 32 px or a compact scale."""
+        if self._icon_px is not None:
+            return self._icon_px
+        if self._height >= 90:
+            return 32
+        return max(12, int(round(self._height * 0.24)))
 
     def _redraw(self) -> None:
         self.delete("all")
         fill, border = self._fill_and_border()
         p = self._palette
         foreground = p.fore_main if self._enabled else p.fore_dim
-        icon_colour = self._accent if (self._selected and self._enabled) else foreground
+        highlighted = self._enabled and (self._selected or self._pending)
+        icon_colour = self._accent if highlighted else foreground
         w, h = self._width, self._height
-        radius = theme.BUTTON_RADIUS
+        radius = self._radius
 
         _rounded_rect(self, 1, 1, w - 1, h - 1, radius, fill=fill, outline=border)
         if self._selected and self._enabled:
             _accent_tint(self, 1, 1, w - 1, h - 1, radius, fill, self._accent)
             _accent_border(self, 1, 1, w - 1, h - 1, radius, self._accent)
 
-        icon_size = 32 if h >= 90 else max(12, int(h * 0.4))
-        _glyph(self, self._icon, w / 2.0, h * 0.36, icon_size, icon_colour)
-        # Caption centred near the bottom, as ImageAboveText lays it out.
-        caption_y = h - max(18.0, h * 0.22)
+        # ImageAboveText: glyph in the upper part, caption near the bottom. For a
+        # short tile (the 104 x 40 charge row) the same two bands are squeezed
+        # rather than letting the icon and caption collide.
+        icon_size = self._icon_size()
+        if h >= 56:
+            icon_cy = h * 0.34
+            caption_y = h - max(14.0, h * 0.16)
+        else:
+            icon_cy = max(icon_size / 2.0 + 1.0, h * 0.30)
+            caption_y = h - max(7.0, self._font_px * 0.8) - 1
+        _glyph(self, self._icon, w / 2.0, icon_cy, icon_size, icon_colour)
         self.create_text(w / 2.0, caption_y, text=self._title, fill=foreground,
-                         font=_font(theme.FONT_PX))
+                         font=_font(self._font_px))
 
 
 # ---------------------------------------------------------------------------
@@ -615,6 +687,11 @@ class ActionButton(tk.Canvas):
     (``borderSecond``); ``activated`` is RButton's toggled/highlighted state
     (accent gradient border + subtle accent tint), not a click state. Hover and
     press shading are automatic and there is no focus ring.
+
+    ``set_pending`` is the click's instant feedback: an accent-tinted fill and a
+    ``watch`` cursor are painted before the write starts and cleared when it
+    finishes. The compact window passes ``font_px``, ``icon_px`` and a 3 px
+    ``radius`` so the footer/tool rows scale down with the rest of the form.
     """
 
     def __init__(
@@ -631,6 +708,8 @@ class ActionButton(tk.Canvas):
         icon: str | None = None,
         activated: bool = False,
         font_px: int = 12,
+        icon_px: int | None = None,
+        radius: int = theme.BUTTON_RADIUS,
     ) -> None:
         self._palette = palette
         self._text = str(text)
@@ -641,10 +720,14 @@ class ActionButton(tk.Canvas):
         self._secondary = bool(secondary)
         self._icon = _resolve_icon(icon, self._text) if icon is not None else None
         self._activated = bool(activated)
+        self._pending = False
         self._enabled = True
         self._hover = False
         self._pressed = False
-        self._font = _font(font_px)
+        self._font_px = max(6, int(font_px))
+        self._font = _font(self._font_px)
+        self._icon_px = int(icon_px) if icon_px else None
+        self._radius = max(0, int(radius))
 
         super().__init__(
             master,
@@ -668,6 +751,11 @@ class ActionButton(tk.Canvas):
         return self._activated
 
     @property
+    def pending(self) -> bool:
+        """Whether a click on this button is still waiting for its write."""
+        return self._pending
+
+    @property
     def enabled(self) -> bool:
         return self._enabled
 
@@ -681,6 +769,24 @@ class ActionButton(tk.Canvas):
             self._activated = value
             self._redraw()
 
+    def set_pending(self, value: bool) -> None:
+        """Mark the click as accepted (tinted fill + watch cursor).
+
+        Painted before the write starts and cleared when its completion callback
+        runs, so a button that is doing something never looks untouched.
+        """
+        value = bool(value) and self._enabled
+        if value == self._pending:
+            return
+        self._pending = value
+        try:
+            self.configure(
+                cursor="watch" if value else ("hand2" if self._enabled else "arrow")
+            )
+        except Exception:  # noqa: BLE001 - a display-less stand-in may lack configure
+            pass
+        self._redraw()
+
     def set_enabled(self, value: bool) -> None:
         """Enable/disable; a disabled button never fires its command."""
         value = bool(value)
@@ -690,6 +796,7 @@ class ActionButton(tk.Canvas):
         if not value:
             self._hover = False
             self._pressed = False
+            self._pending = False
         self.configure(cursor="hand2" if value else "arrow")
         self._redraw()
 
@@ -741,11 +848,22 @@ class ActionButton(tk.Canvas):
             base = _hover_fill(base, p, theme.PRESS_SHIFT)
         elif self._hover:
             base = _hover_fill(base, p, theme.HOVER_SHIFT)
+        if self._pending and not self._pressed:
+            base = _blend(base, self._accent, 0.12)
+        resting = p.border_second if self._secondary else p.border_main
         if self._activated:
             border = self._accent
+        elif self._pending:
+            border = _blend(resting, self._accent, 0.6)
         else:
-            border = p.border_second if self._secondary else p.border_main
+            border = resting
         return base, border
+
+    def _icon_size(self) -> int:
+        """Glyph size: explicit, else the roomy 32 px or the compact 16 px."""
+        if self._icon_px is not None:
+            return self._icon_px
+        return 32 if self._height >= 44 else 16
 
     def _redraw(self) -> None:
         self.delete("all")
@@ -753,7 +871,7 @@ class ActionButton(tk.Canvas):
         p = self._palette
         foreground = p.fore_main if self._enabled else p.fore_dim
         w, h = self._width, self._height
-        radius = theme.BUTTON_RADIUS
+        radius = self._radius
 
         _rounded_rect(self, 1, 1, w - 1, h - 1, radius, fill=fill, outline=border)
         if self._activated and self._enabled:
@@ -763,21 +881,24 @@ class ActionButton(tk.Canvas):
         label = self.create_text(w / 2.0, h / 2.0, text=self._text, fill=foreground,
                                  font=self._font)
         if self._icon:
-            self._draw_with_icon(label, foreground)
+            icon_colour = self._accent if (self._pending and self._enabled) else foreground
+            self._draw_with_icon(label, foreground, icon_colour)
 
-    def _draw_with_icon(self, label: int, colour: str) -> None:
+    def _draw_with_icon(self, label: int, colour: str,
+                        icon_colour: str | None = None) -> None:
         """Centre the icon+text group, icon before text (ImageBeforeText)."""
         bbox = self.bbox(label)
         if not bbox:
             return
         text_width = bbox[2] - bbox[0]
         w, h = self._width, self._height
-        icon_size = 32 if h >= 44 else 16
-        gap = 8
+        icon_size = self._icon_size()
+        gap = 8 if self._icon_px is None else max(3, self._icon_px // 3)
         total = icon_size + gap + text_width
-        left = (w - total) / 2.0
+        left = max(2.0, (w - total) / 2.0)
         self.coords(label, left + icon_size + gap + text_width / 2.0, h / 2.0)
-        _glyph(self, self._icon, left + icon_size / 2.0, h / 2.0, icon_size, colour)
+        _glyph(self, self._icon, left + icon_size / 2.0, h / 2.0, icon_size,
+               icon_colour or colour)
 
 
 # ---------------------------------------------------------------------------
@@ -1004,7 +1125,16 @@ class PanelHeader(tk.Frame):
 
     ``variant="battery"`` (``panelBatteryTitle``): 787 x 44, icon at (8, 3),
     title at x = 43, value 324 x 36 at x = 455.
+
+    The compact 600 x 400 window passes a smaller ``width`` / ``height`` with
+    ``icon_px`` and ``font_pt``; the layout then scales from those (icon at
+    (6, centred), title after it, value right-aligned with a width proportional
+    to the header) instead of using G-Helper's design-time offsets, which only
+    fit the 787 px form.
     """
+
+    #: Width at which G-Helper's literal offsets are still correct.
+    DESIGN_TIME_WIDTH = 787
 
     def __init__(
         self,
@@ -1016,10 +1146,12 @@ class PanelHeader(tk.Frame):
         height: int = 40,
         variant: str = "standard",
         icon: str = "dot",
+        icon_px: int = 32,
+        font_pt: int = 9,
     ) -> None:
         variant = str(variant).strip().lower()
         battery = variant == "battery"
-        if battery and int(height) == 40:
+        if battery and int(height) == 40 and int(width) == self.DESIGN_TIME_WIDTH:
             height = 44
 
         super().__init__(
@@ -1039,13 +1171,29 @@ class PanelHeader(tk.Frame):
         self._variant = variant
         self._width = int(width)
         self._height = int(height)
+        self._icon_px = max(8, int(icon_px))
+        self._font = (theme.FONT_FAMILY, max(1, int(font_pt)))
         self._icon = _resolve_icon(icon, self._title)
 
-        icon_x = 8
-        icon_y = 3 if battery else 0
-        title_x = 43 if battery else 40
-        value_x = 455 if battery else 387
-        value_width = 324 if battery else 400
+        if self._width == self.DESIGN_TIME_WIDTH and self._icon_px == 32:
+            # The roomy design-time geometry, pinned by the layout spec.
+            icon_x = 8
+            icon_y = 3 if battery else 0
+            title_x = 43 if battery else 40
+            value_x = 455 if battery else 387
+            value_width = 324 if battery else 400
+            value_height = 36
+        else:
+            # Compact geometry derived from the requested icon size. Everything
+            # stays inside the header: 6 px gutter, 8 px icon-to-title gap, and
+            # a right-aligned value block at most 38 % of the width.
+            pad = 6
+            icon_x = pad
+            icon_y = max(0, (self._height - self._icon_px) // 2)
+            title_x = pad + self._icon_px + 8
+            value_width = max(160, min(280, int(self._width * 0.38)))
+            value_x = self._width - pad - value_width
+            value_height = min(36, self._height)
         # The title label stops where the value label starts, so a long title
         # can never paint over the value.
         title_width = value_x - title_x
@@ -1059,24 +1207,34 @@ class PanelHeader(tk.Frame):
         self.title_width = title_width
 
         self._icon_canvas = tk.Canvas(
-            self, width=32, height=32, highlightthickness=0, bd=0,
-            bg=palette.form_back,
+            self, width=self._icon_px, height=self._icon_px,
+            highlightthickness=0, bd=0, bg=palette.form_back,
         )
         self._icon_canvas.place(x=icon_x, y=icon_y)
-        _glyph(self._icon_canvas, self._icon, 16, 16, 32, palette.fore_main)
+        self._draw_icon()
 
         self._title_label = tk.Label(
             self, text=self._title, bg=palette.form_back, fg=palette.fore_main,
-            font=_HEADER_FONT, anchor="w",
+            font=self._font, anchor="w",
         )
         self._title_label.place(x=title_x, y=0, width=title_width,
                                 height=self._height)
 
         self._value_label = tk.Label(
             self, text="", bg=palette.form_back, fg=palette.fore_main,
-            font=_HEADER_FONT, anchor="e",
+            font=self._font, anchor="e",
         )
-        self._value_label.place(x=value_x, y=0, width=value_width, height=36)
+        self._value_label.place(
+            x=value_x, y=max(0, (self._height - value_height) // 2),
+            width=value_width, height=value_height,
+        )
+
+    def _draw_icon(self) -> None:
+        """Paint the header glyph at the widget's own icon size."""
+        self._icon_canvas.delete("all")
+        half = self._icon_px / 2.0
+        _glyph(self._icon_canvas, self._icon, half, half, self._icon_px,
+               self._palette.fore_main)
 
     # -- API --------------------------------------------------------------
     @property
@@ -1103,8 +1261,7 @@ class PanelHeader(tk.Frame):
         self._icon_canvas.configure(bg=palette.form_back)
         self._title_label.configure(bg=palette.form_back, fg=palette.fore_main)
         self._value_label.configure(bg=palette.form_back, fg=palette.fore_main)
-        self._icon_canvas.delete("all")
-        _glyph(self._icon_canvas, self._icon, 16, 16, 32, palette.fore_main)
+        self._draw_icon()
 
 
 # ---------------------------------------------------------------------------
@@ -1143,13 +1300,13 @@ class Hint(tk.Label):
     """A subdued hint line."""
 
     def __init__(self, master: tk.Misc, *, palette: theme.Palette,
-                 text: str = "") -> None:
+                 text: str = "", font_px: int | None = None) -> None:
         super().__init__(
             master,
             text=text,
             bg=palette.form_back,
             fg=palette.fore_dim,
-            font=("Segoe UI", 8),
+            font=_font(font_px) if font_px else ("Segoe UI", 8),
             anchor="w",
             justify="left",
             wraplength=430,

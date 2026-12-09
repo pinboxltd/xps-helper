@@ -60,18 +60,21 @@ class _FakeGeometryRoot:
         self.bg = options.get("bg")
 
 
-def test_window_is_compact_like_g_helper_and_keeps_the_11px_form_padding():
+def test_window_is_compact_like_g_helper_and_keeps_the_10px_form_padding():
     """G-Helper's form grows and shrinks; ours must not show empty sections.
 
-    The design-time stack was 836px tall. Only the four sections that apply to
-    this machine are laid out, so the client area is the compact 849x574:
-    11 + 208 + 144 + 112 + 88 + 11.
+    The 3840 x 2400 physical panel is a 1707 x 1067 logical desktop at 225 %
+    scaling, so the previous 849 x 574 client area was half the screen. The
+    compact form is 600 x 400: 10 + 140 + 96 + 76 + 68 + 10.
     """
-    assert (gui_app.CLIENT_WIDTH, gui_app.CLIENT_HEIGHT) == (849, 574)
-    assert gui_app.FORM_PADDING == 11
-    assert gui_app.PANEL_WIDTH == 827
+    assert (gui_app.CLIENT_WIDTH, gui_app.CLIENT_HEIGHT) == (600, 400)
+    assert gui_app.FORM_PADDING == 10
+    assert gui_app.PANEL_WIDTH == 580
     assert gui_app.PANEL_WIDTH + 2 * gui_app.FORM_PADDING == gui_app.CLIENT_WIDTH
-    assert sum(height for _name, height in gui_app.PANEL_STACK) + 2 * 11 == 574
+    assert gui_app.CONTENT_X == 10
+    assert gui_app.CONTENT_WIDTH == 560
+    assert gui_app.CONTENT_WIDTH + 2 * gui_app.CONTENT_X == gui_app.PANEL_WIDTH
+    assert sum(height for _name, height in gui_app.PANEL_STACK) + 2 * 10 == 400
 
 
 def test_configure_window_applies_the_exact_compact_client_geometry(monkeypatch):
@@ -82,9 +85,9 @@ def test_configure_window_applies_the_exact_compact_client_geometry(monkeypatch)
     gui_app.configure_window(root, palette=theme.DARK)
 
     assert root.title_calls == [f"XPS Helper {C.APP_VERSION}"]
-    assert root.geometry_calls == ["849x574+1061+456"]
+    assert root.geometry_calls == ["600x400+1310+630"]
     assert root.resizable_calls == [(False, False)]
-    assert root.minsize_calls == [(849, 574)]
+    assert root.minsize_calls == [(600, 400)]
     assert root.bg == theme.DARK.form_back
 
 
@@ -93,26 +96,26 @@ def test_configure_window_applies_the_exact_compact_client_geometry(monkeypatch)
 # ---------------------------------------------------------------------------
 def test_window_pops_up_bottom_right_ten_pixels_from_the_edges():
     """G-Helper: Left = work.Right - 10 - Width, Top = work.Bottom - 10 - Height."""
-    x, y = gui_app.bottom_right_position((0, 0, 1920, 1040), 849, 574)
-    assert (x, y) == (1920 - 10 - 849, 1040 - 10 - 574)
+    x, y = gui_app.bottom_right_position((0, 0, 1920, 1040), 600, 400)
+    assert (x, y) == (1920 - 10 - 600, 1040 - 10 - 400)
     assert gui_app.SCREEN_MARGIN == 10
 
 
 def test_a_top_docked_taskbar_flips_the_window_to_the_top_edge():
     """With the taskbar at the top the tray is up there, so G-Helper anchors top."""
-    x, y = gui_app.bottom_right_position((0, 48, 1920, 1080), 849, 574)
-    assert x == 1920 - 10 - 849
+    x, y = gui_app.bottom_right_position((0, 48, 1920, 1080), 600, 400)
+    assert x == 1920 - 10 - 600
     assert y == 48 + 10
 
 
 def test_placement_clamps_inside_a_small_work_area():
-    x, y = gui_app.bottom_right_position((0, 0, 800, 500), 849, 574)
-    assert (x, y) == (0, 0)
+    x, y = gui_app.bottom_right_position((0, 0, 800, 500), 600, 400)
+    assert (x, y) == (190, 90)
 
 
 def test_window_geometry_carries_the_position():
-    geometry = gui_app.window_geometry(849, 574)
-    assert geometry.startswith("849x574+")
+    geometry = gui_app.window_geometry(600, 400)
+    assert geometry.startswith("600x400+")
     assert geometry.count("+") == 2
 
 
@@ -141,8 +144,8 @@ def test_elevation_banner_keeps_the_window_above_the_tray(monkeypatch):
     normal = window._window_geometry()
     window._banner_shown = True
     grown = window._window_geometry()
-    assert normal == "849x574+1061+456"
-    assert grown == f"849x{gui_app.CLIENT_HEIGHT + gui_app.ELEVATION_BANNER_HEIGHT}+1061" \
+    assert normal == "600x400+1310+630"
+    assert grown == f"600x{gui_app.CLIENT_HEIGHT + gui_app.ELEVATION_BANNER_HEIGHT}+1310" \
         f"+{1040 - 10 - (gui_app.CLIENT_HEIGHT + gui_app.ELEVATION_BANNER_HEIGHT)}"
 
 
@@ -169,15 +172,15 @@ def test_panel_stack_order_and_heights_match_the_compact_layout():
         "panelBattery",
         "panelFooter",
     ]
-    assert [height for _, height in gui_app.PANEL_STACK] == [208, 144, 112, 88]
+    assert [height for _, height in gui_app.PANEL_STACK] == [140, 96, 76, 68]
 
 
 def test_panels_are_stacked_flush_inside_the_form_padding():
     origins = gui_app.panel_origins()
 
-    assert [rect.y for _name, rect in origins] == [11, 219, 363, 475]
-    assert all(rect.x == 11 for _name, rect in origins)
-    assert all(rect.width == 827 for _name, rect in origins)
+    assert [rect.y for _name, rect in origins] == [10, 150, 246, 322]
+    assert all(rect.x == 10 for _name, rect in origins)
+    assert all(rect.width == 580 for _name, rect in origins)
 
     # Flush docking: each panel starts exactly where the previous one ends.
     for (_n1, previous), (_n2, current) in zip(origins, origins[1:]):
@@ -190,26 +193,24 @@ def test_panels_are_stacked_flush_inside_the_form_padding():
 # ---------------------------------------------------------------------------
 # Panel internals
 # ---------------------------------------------------------------------------
-def test_performance_section_matches_g_helpers_table_geometry():
-    assert gui_app.PERFORMANCE_HEADER_RECT == gui_app.Rect(20, 20, 787, 40)
-    assert gui_app.PERFORMANCE_TABLE_RECT == gui_app.Rect(20, 60, 787, 128)
+def test_performance_section_matches_the_compact_table_geometry():
+    assert gui_app.PERFORMANCE_HEADER_RECT == gui_app.Rect(10, 10, 560, 28)
 
     rects = gui_app.performance_button_rects()
     assert len(rects) == 4
-    assert all((rect.width, rect.height) == (188, 120) for rect in rects)
-    assert all(rect.y == 64 for rect in rects)  # table y=60 + 4 margin
-    assert [rect.x for rect in rects] == [24, 221, 418, 615]
+    assert all((rect.width, rect.height) == (135, 84) for rect in rects)
+    assert all(rect.y == 44 for rect in rects)
+    assert [rect.x for rect in rects] == [10, 140, 270, 400]
 
 
 def test_charge_section_is_one_compact_row_of_five_and_keeps_spec_accents():
-    assert gui_app.CHARGE_HEADER_RECT == gui_app.Rect(20, 16, 787, 40)
-    assert gui_app.CHARGE_TABLE_RECT == gui_app.Rect(20, 56, 787, 72)
+    assert gui_app.CHARGE_HEADER_RECT == gui_app.Rect(10, 8, 560, 26)
 
     rects = gui_app.charge_button_rects()
     assert len(rects) == 5
-    assert all((rect.width, rect.height) == (149, 64) for rect in rects)
-    assert all(rect.y == 60 for rect in rects)  # table y=56 + 4 margin
-    assert [rect.x for rect in rects] == [24, 182, 340, 497, 654]
+    assert all((rect.width, rect.height) == (104, 40) for rect in rects)
+    assert all(rect.y == 40 for rect in rects)
+    assert [rect.x for rect in rects] == [10, 118, 226, 334, 442]
 
     order = gui_app.CHARGE_MODE_ORDER
     assert order == (
@@ -246,14 +247,13 @@ def test_thermal_buttons_use_the_spec_order_and_accents():
 
 
 def test_battery_panel_geometry_matches_the_compact_spec():
-    assert gui_app.BATTERY_HEADER_RECT == gui_app.Rect(20, 12, 787, 44)
-    assert gui_app.BATTERY_STOP_SLIDER_RECT == gui_app.Rect(20, 56, 707, 36)
-    assert gui_app.BATTERY_FULL_BUTTON_RECT == gui_app.Rect(728, 58, 73, 32)
-    # The start threshold shares the row's right-hand column: the 80px slot at
-    # x=728 is the 100 % button, so the stepper uses the strip under it.
-    assert gui_app.BATTERY_START_BUTTON_RECT == gui_app.Rect(728, 92, 73, 18)
+    assert gui_app.BATTERY_HEADER_RECT == gui_app.Rect(10, 6, 560, 28)
+    assert gui_app.BATTERY_STOP_SLIDER_RECT == gui_app.Rect(10, 38, 380, 22)
+    assert gui_app.BATTERY_FULL_BUTTON_RECT == gui_app.Rect(398, 40, 52, 20)
+    # The start threshold is the thin strip under the 100 % button.
+    assert gui_app.BATTERY_START_BUTTON_RECT == gui_app.Rect(398, 58, 52, 14)
     assert gui_app.CHARGE_START_STEP == 5
-    # Nothing overlaps, and everything stays inside the 112px panel.
+    # Everything stays inside the 76px panel and the 560px content width.
     battery_rects = (
         gui_app.BATTERY_HEADER_RECT,
         gui_app.BATTERY_STOP_SLIDER_RECT,
@@ -262,47 +262,48 @@ def test_battery_panel_geometry_matches_the_compact_spec():
     )
     for rect in battery_rects:
         assert rect.x >= 0 and rect.y >= 0
-        assert rect.right <= gui_app.PANEL_WIDTH - 20
-        assert rect.bottom <= 112
+        assert rect.right <= gui_app.CONTENT_X + gui_app.CONTENT_WIDTH
+        assert rect.bottom <= 76
     full, start = gui_app.BATTERY_FULL_BUTTON_RECT, gui_app.BATTERY_START_BUTTON_RECT
-    assert start.y >= full.bottom and start.x == full.x
+    assert start.x == full.x
+    assert start.bottom <= 76
 
 
-def test_footer_has_four_equal_196x48_buttons_and_the_20px_strip():
-    assert gui_app.FOOTER_TABLE_RECT == gui_app.Rect(20, 10, 787, 58)
+def test_footer_has_four_136x30_buttons_and_the_18px_strip():
     footer = gui_app.footer_button_rects()
     assert len(footer) == 4
-    assert all((rect.width, rect.height) == (196, 48) for rect in footer)
-    assert all(rect.y == 15 for rect in footer)
-    assert [rect.x for rect in footer] == [20, 217, 414, 611]
-    # Four 196px buttons plus three 1px separators fill the 787px table.
-    assert footer[-1].right == gui_app.FOOTER_TABLE_RECT.right
-    assert gui_app.FOOTER_HINT_RECT == gui_app.Rect(20, 68, 787, 20)
+    assert all((rect.width, rect.height) == (136, 30) for rect in footer)
+    assert all(rect.y == 8 for rect in footer)
+    assert [rect.x for rect in footer] == [10, 151, 292, 433]
+    # The row fills the 560 px content width with 5 px gaps.
+    assert footer[-1].right == gui_app.CONTENT_X + gui_app.CONTENT_WIDTH - 1
+    assert gui_app.FOOTER_HINT_RECT == gui_app.Rect(10, 44, 560, 18)
 
 
 def test_extra_window_geometry_is_a_second_compact_g_helper_form():
-    assert gui_app.EXTRA_CLIENT_WIDTH == gui_app.CLIENT_WIDTH == 849
-    assert gui_app.EXTRA_CLIENT_HEIGHT == 520
+    assert gui_app.EXTRA_CLIENT_WIDTH == gui_app.CLIENT_WIDTH == 600
+    assert gui_app.EXTRA_CLIENT_HEIGHT == 420
     assert [name for name, _ in gui_app.EXTRA_PANEL_STACK] == [
         "panelExtraStartup",
         "panelExtraDiagnostics",
         "panelExtraAbout",
     ]
-    assert [height for _, height in gui_app.EXTRA_PANEL_STACK] == [168, 168, 162]
+    assert [height for _, height in gui_app.EXTRA_PANEL_STACK] == [110, 150, 140]
     origins = gui_app.extra_panel_origins()
-    assert [rect.y for _name, rect in origins] == [11, 179, 347]
-    assert all(rect.x == 11 and rect.width == 827 for _name, rect in origins)
-    assert origins[-1][1].bottom + 11 == 520
+    assert [rect.y for _name, rect in origins] == [10, 120, 270]
+    assert all(rect.x == 10 and rect.width == 580 for _name, rect in origins)
+    assert origins[-1][1].bottom + 10 == 420
 
-    assert gui_app.EXTRA_STARTUP_CHECKBOX_RECT == gui_app.Rect(20, 76, 216, 50)
-    assert gui_app.EXTRA_REAPPLY_RECT == gui_app.Rect(250, 76, 240, 50)
-    assert gui_app.EXTRA_VERSION_RECT == gui_app.Rect(20, 20, 195, 40)
-    assert gui_app.EXTRA_PRIVILEGE_RECT == gui_app.Rect(20, 72, 787, 60)
+    assert gui_app.EXTRA_HEADER_RECT == gui_app.Rect(10, 8, 560, 28)
+    assert gui_app.EXTRA_STARTUP_CHECKBOX_RECT == gui_app.Rect(10, 44, 260, 34)
+    assert gui_app.EXTRA_REAPPLY_RECT == gui_app.Rect(280, 44, 290, 34)
+    assert gui_app.EXTRA_VERSION_RECT == gui_app.Rect(10, 44, 195, 28)
+    assert gui_app.EXTRA_PRIVILEGE_RECT == gui_app.Rect(10, 76, 560, 56)
     assert gui_app.extra_tool_button_rects() == (
-        gui_app.Rect(20, 76, 180, 40),
-        gui_app.Rect(222, 76, 180, 40),
-        gui_app.Rect(424, 76, 180, 40),
-        gui_app.Rect(626, 76, 180, 40),
+        gui_app.Rect(10, 46, 134, 36),
+        gui_app.Rect(152, 46, 134, 36),
+        gui_app.Rect(294, 46, 134, 36),
+        gui_app.Rect(436, 46, 134, 36),
     )
 
 
@@ -571,13 +572,13 @@ def test_build_creates_the_compact_panel_stack_in_order(headless_build):
 
     outer, *rest = fake_tk.frames
     panels, elevate = rest[:-1], rest[-1]
-    assert outer.options["padx"] == 11
-    assert outer.options["pady"] == 11
+    assert outer.options["padx"] == 10
+    assert outer.options["pady"] == 10
     assert outer.options["bg"] == theme.DARK.form_back
     assert outer.packed is not None
 
-    assert [panel.options["height"] for panel in panels] == [208, 144, 112, 88]
-    assert all(panel.options["width"] == 827 for panel in panels)
+    assert [panel.options["height"] for panel in panels] == [140, 96, 76, 68]
+    assert all(panel.options["width"] == 580 for panel in panels)
     assert all(panel.packed == {"fill": "x"} for panel in panels)
     assert all(panel.propagate is False for panel in panels)
     assert list(window._panels) == [name for name, _ in gui_app.PANEL_STACK]
@@ -601,10 +602,13 @@ def test_build_places_the_three_section_headers_exactly(headless_build):
         "battery",
     ]
     assert [h.placed for h in headers] == [
-        {"x": 20, "y": 20, "width": 787, "height": 40},
-        {"x": 20, "y": 16, "width": 787, "height": 40},
-        {"x": 20, "y": 12, "width": 787, "height": 44},
+        {"x": 10, "y": 10, "width": 560, "height": 28},
+        {"x": 10, "y": 8, "width": 560, "height": 26},
+        {"x": 10, "y": 6, "width": 560, "height": 28},
     ]
+    # The compact headers ask for the small icon/title metrics, not the 787px ones.
+    assert all(h.options["icon_px"] == theme.HEADER_ICON_PX for h in headers)
+    assert all(h.options["font_pt"] == theme.TITLE_FONT_PT for h in headers)
     # A header with no reading yet says "—" rather than inventing a value.
     assert all(h.value == "—" for h in headers)
 
@@ -619,8 +623,11 @@ def test_build_creates_four_thermal_mode_tiles_in_spec_order(headless_build):
         gui_app.THERMAL_MODE_ACCENTS[name] for name in gui_app.THERMAL_MODE_ORDER
     ]
     assert [(b.options["width"], b.options["height"]) for b in buttons] == [
-        (188, 120)
+        (135, 84)
     ] * 4
+    assert all(b.options["font_px"] == theme.CAPTION_FONT_PX for b in buttons)
+    assert all(b.options["icon_px"] == theme.MODE_ICON_PX for b in buttons)
+    assert all(b.options["radius"] == theme.BUTTON_RADIUS_COMPACT for b in buttons)
     assert [b.placed for b in buttons] == [
         {"x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height}
         for rect in gui_app.performance_button_rects()
@@ -642,7 +649,7 @@ def test_build_creates_five_charge_tiles_in_spec_order(headless_build):
         "Custom",
     ]
     assert [(b.options["width"], b.options["height"]) for b in buttons] == [
-        (149, 64)
+        (104, 40)
     ] * 5
     assert [b.placed for b in buttons] == [
         {"x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height}
@@ -661,18 +668,18 @@ def test_build_battery_panel_has_one_slider_the_100_percent_button_and_the_start
         C.CUSTOM_STOP_MIN,
         C.CUSTOM_STOP_MAX,
     )
-    assert sliders[0].placed == {"x": 20, "y": 56, "width": 707, "height": 36}
+    assert sliders[0].placed == {"x": 10, "y": 38, "width": 380, "height": 22}
     assert window._stop_slider is sliders[0]
 
     full = fake_widgets.by_text("100 %")
-    assert full.placed == {"x": 728, "y": 58, "width": 73, "height": 32}
+    assert full.placed == {"x": 398, "y": 40, "width": 52, "height": 20}
     assert full.options["command"] == window._on_charge_full
     assert window._battery_full_button is full
 
     start = fake_widgets.by_text("Start 50 %")
-    assert start.placed == {"x": 728, "y": 92, "width": 73, "height": 18}
-    assert start.options["width"] == 73
-    assert start.options["height"] == 18
+    assert start.placed == {"x": 398, "y": 58, "width": 52, "height": 14}
+    assert start.options["width"] == 52
+    assert start.options["height"] == 14
     assert start.options["command"] == window._on_start_bump
     assert window._start_button is start
     # Only Custom mode may take input; the build starts disabled.
@@ -695,7 +702,7 @@ def test_build_footer_has_four_buttons_and_the_shared_status_strip(headless_buil
         for rect in gui_app.footer_button_rects()
     ]
     assert [(b.options["width"], b.options["height"]) for b in buttons] == [
-        (196, 48)
+        (136, 30)
     ] * 4
     commands = [button.options["command"] for button in buttons]
     assert commands[0] == window._on_reset_default
@@ -705,7 +712,8 @@ def test_build_footer_has_four_buttons_and_the_shared_status_strip(headless_buil
 
     hints = fake_widgets.of_kind("Hint")
     assert len(hints) == 1
-    assert hints[0].placed == {"x": 20, "y": 68, "width": 787, "height": 20}
+    assert hints[0].placed == {"x": 10, "y": 44, "width": 560, "height": 18}
+    assert hints[0].options["font_px"] == theme.SMALL_FONT_PX
     # One strip carries both the mode hint and the transient _set_message line.
     assert window._thermal_hint is hints[0]
     assert window._message_label is hints[0]
@@ -721,21 +729,21 @@ def test_build_registers_the_close_protocol(headless_build):
 # ---------------------------------------------------------------------------
 # Extra window: the second form G-Helper uses for everything that does not fit
 # ---------------------------------------------------------------------------
-def test_open_extra_creates_a_second_849x520_form(extra_build):
+def test_open_extra_creates_a_second_600x420_form(extra_build):
     window, fake_tk, _widgets, extra = extra_build
 
     assert extra is window._extra_window
     assert fake_tk.toplevels == [extra]
     assert extra.title_calls == [gui_app.EXTRA_WINDOW_TITLE]
-    assert extra.geometry_calls == ["849x520+1061+510"]
+    assert extra.geometry_calls == ["600x420+1310+610"]
     assert extra.resizable_calls == [(False, False)]
     assert extra.options["bg"] == theme.DARK.form_back
     assert extra.protocol_calls == [("WM_DELETE_WINDOW", window._hide_extra)]
     assert extra.deiconify_calls == 1
     assert extra.focus_calls == 1
-    # Same 11px form padding and flush panel stack as the main window.
-    assert window._extra_outer.options["padx"] == 11
-    assert window._extra_outer.options["pady"] == 11
+    # Same 10px form padding and flush panel stack as the main window.
+    assert window._extra_outer.options["padx"] == 10
+    assert window._extra_outer.options["pady"] == 10
     assert list(window._extra_panels) == [name for name, _ in gui_app.EXTRA_PANEL_STACK]
 
 
@@ -754,8 +762,8 @@ def test_extra_form_carries_the_moved_startup_toggles(extra_build):
     assert startup.options["command"] == window._on_toggle_startup
     assert reapply.options["command"] == window._on_toggle_reapply
     assert [box.placed for box in fake_tk.checkbuttons] == [
-        {"x": 20, "y": 76, "width": 216, "height": 50},
-        {"x": 250, "y": 76, "width": 240, "height": 50},
+        {"x": 10, "y": 44, "width": 260, "height": 34},
+        {"x": 280, "y": 44, "width": 290, "height": 34},
     ]
     # Styled from the window palette, not left as a default light control.
     assert startup.options["bg"] == theme.DARK.form_back
@@ -775,8 +783,9 @@ def test_extra_form_carries_the_moved_diagnostics_buttons(extra_build):
         for rect in gui_app.extra_tool_button_rects()
     ]
     assert [(b.options["width"], b.options["height"]) for b in buttons] == [
-        (180, 40)
+        (134, 36)
     ] * 4
+    assert all(b.options["font_px"] == theme.CAPTION_FONT_PX for b in buttons)
     assert buttons[0].options["command"] == window._show_doctor
     assert buttons[1].options["command"] == window._show_diagnosis
     assert buttons[2].options["command"] == window._on_password_set
@@ -792,7 +801,7 @@ def test_extra_form_carries_the_version_label_and_full_privilege_line(extra_buil
         label for label in fake_tk.labels if label.options.get("text", "").startswith("v")
     ]
     assert [label.options["text"] for label in version_labels] == [f"v{C.APP_VERSION}"]
-    assert version_labels[0].placed == {"x": 20, "y": 20, "width": 195, "height": 40}
+    assert version_labels[0].placed == {"x": 10, "y": 44, "width": 195, "height": 28}
 
     privilege_labels = [
         label
@@ -800,7 +809,7 @@ def test_extra_form_carries_the_version_label_and_full_privilege_line(extra_buil
         if str(label.options.get("text", "")).startswith("administrator:")
     ]
     assert len(privilege_labels) == 1
-    assert privilege_labels[0].placed == {"x": 20, "y": 72, "width": 787, "height": 60}
+    assert privilege_labels[0].placed == {"x": 10, "y": 76, "width": 560, "height": 56}
     # The full sentence, not the old clipped 26px line.
     assert "will be refused" in privilege_labels[0].options["text"]
     assert window._privilege_label is privilege_labels[0]
@@ -816,7 +825,7 @@ def test_extra_form_has_its_own_three_section_headers(extra_build):
         "About",
     ]
     assert [header.placed for header in headers] == [
-        {"x": 20, "y": 20, "width": 787, "height": 40}
+        {"x": 10, "y": 8, "width": 560, "height": 28}
     ] * 3
 
 

@@ -11,12 +11,21 @@ Layout
 The window is a port of G-Helper's ``SettingsForm`` (see
 ``docs/ghelper-layout-spec.md``) with its ``AutoSize = GrowAndShrink`` behaviour:
 only the sections that apply to this machine are laid out, so the client area is
-a compact 849x574 -- 11px form padding, and a flush top-down stack of four
-827px-wide panels. Everything G-Helper moves into its separate **Extra** form
-(startup toggles, diagnostics, version and privilege state) lives in a second
-849x520 Toplevel instead of stretching the main window. The geometry constants
-and pure rect helpers live at module level so the structure is testable without
-a display -- CI runs headless on ubuntu-latest.
+a compact **600 x 400** -- 10 px form padding, and a flush top-down stack of four
+580 px-wide panels whose controls are 560 px wide. That is a ~35 % x ~37 % popup
+on the 1707 x 1067 logical desktop, not the half-screen dialog the 849 x 574
+form was. Everything G-Helper moves into its separate **Extra** form (startup
+toggles, diagnostics, version and privilege state) lives in a second 600 x 420
+Toplevel instead of stretching the main window. The geometry constants and pure
+rect helpers live at module level so the structure is testable without a
+display -- CI runs headless on ubuntu-latest.
+
+Responsiveness
+--------------
+Every click paints its pending state and writes the message strip *before* any
+worker thread starts, so the click is acknowledged within the same frame. Writes
+share one queue and are never dropped; background polls never take the write
+slot and are paused while a write is in flight. See ``_run_async``.
 
 Threading rule
 --------------
@@ -64,29 +73,36 @@ WINDOW_TITLE = f"{C.APP_DISPLAY_NAME} {C.APP_VERSION}"
 # ``AutoSize = GrowAndShrink``.
 # ---------------------------------------------------------------------------
 
-#: Client area of the window. G-Helper's form has ``AutoSize = GrowAndShrink``
-#: and hides every panel that does not apply to the machine, so the real window
-#: is a compact box next to the tray. This is that compact height:
-#: 11 + 208 + 144 + 112 + 88 + 11 = 574. G-Helper is 849 wide, and so is this.
-CLIENT_WIDTH = 849
-CLIENT_HEIGHT = 574
+#: Client area of the window: a compact 600 x 400 popup next to the tray.
+#:
+#: The physical panel is 3840 x 2400 at 225 % scaling, so the desktop is
+#: 1707 x 1067 logical pixels. The previous 849 x 574 form was therefore half
+#: the screen width and read as a huge dialog; 600 x 400 is a ~35 % x ~37 %
+#: utility window while keeping the same panel language. The height is exact:
+#: 10 + 140 + 96 + 76 + 68 + 10 = 400.
+CLIENT_WIDTH = 600
+CLIENT_HEIGHT = 400
 
 #: Padding on every side of the client area.
-FORM_PADDING = 11
+FORM_PADDING = 10
 
-#: Panels are full inner width, at x = 11, docked flush (no gap).
-PANEL_WIDTH = CLIENT_WIDTH - 2 * FORM_PADDING  # 827
+#: Panels are full inner width, docked flush (no gap).
+PANEL_WIDTH = CLIENT_WIDTH - 2 * FORM_PADDING  # 580
+
+#: Every panel insets its controls by 10 px, so each control row is 560 wide.
+CONTENT_X = 10
+CONTENT_WIDTH = PANEL_WIDTH - 2 * CONTENT_X  # 560
 
 #: Top-down panel stack: (attribute name, height). The heights plus the two
-#: 11px paddings sum to :data:`CLIENT_HEIGHT` exactly. Only the sections that
+#: 10 px paddings sum to :data:`CLIENT_HEIGHT` exactly. Only the sections that
 #: apply to this machine are in the main window; the startup toggles,
 #: diagnostics, version label and privilege line live in the Extra window, the
 #: way G-Helper moves everything that does not fit into its separate form.
 PANEL_STACK: tuple[tuple[str, int], ...] = (
-    ("panelPerformance", 208),
-    ("panelCharge", 144),
-    ("panelBattery", 112),
-    ("panelFooter", 88),
+    ("panelPerformance", 140),
+    ("panelCharge", 96),
+    ("panelBattery", 76),
+    ("panelFooter", 68),
 )
 
 
@@ -108,101 +124,80 @@ class Rect:
         return self.y + self.height
 
 
-# Section headers (used by panels 1, 2 and 3).
-HEADER_WIDTH = 787
-HEADER_HEIGHT = 40
-HEADER_X = 20
-HEADER_Y = 20
-BATTERY_HEADER_HEIGHT = 44
-BATTERY_HEADER_Y = 12
+# Section headers, one per panel. Each is CONTENT_WIDTH wide and sits at the
+# panel-local (10, y) the compact spec gives.
+PERFORMANCE_HEADER_RECT = Rect(CONTENT_X, 10, CONTENT_WIDTH, 28)
+CHARGE_HEADER_RECT = Rect(CONTENT_X, 8, CONTENT_WIDTH, 26)
+BATTERY_HEADER_RECT = Rect(CONTENT_X, 6, CONTENT_WIDTH, 28)
 
-# Tables: 787 wide. Performance keeps G-Helper's 128px single row; the charge
-# table shrinks to a 64px button row so its panel is 144 tall.
-TABLE_WIDTH = 787
-TABLE_X = 20
-PERFORMANCE_TABLE_HEIGHT = 128
-PERFORMANCE_TABLE_Y = 60
-PERFORMANCE_TABLE_RECT = Rect(
-    TABLE_X, PERFORMANCE_TABLE_Y, TABLE_WIDTH, PERFORMANCE_TABLE_HEIGHT
-)
-CHARGE_TABLE_Y = 56
-CHARGE_TABLE_HEIGHT = 72
-CHARGE_TABLE_RECT = Rect(TABLE_X, CHARGE_TABLE_Y, TABLE_WIDTH, CHARGE_TABLE_HEIGHT)
-
-# Buttons inside the tables.
+# Performance mode table: four 135 x 84 tiles on the 44 px line. The spec's
+# x positions are pinned literally; each tile is created left to right, so the
+# 5 px a tile overlaps its right neighbour is covered by that neighbour's left
+# border, leaving a flush shared-border row with per-tile hit regions.
 PERFORMANCE_COLUMNS = 4
-PERFORMANCE_BUTTON_WIDTH = 188
-PERFORMANCE_BUTTON_HEIGHT = 120
+PERFORMANCE_BUTTON_WIDTH = 135
+PERFORMANCE_BUTTON_HEIGHT = 84
+PERFORMANCE_BUTTON_Y = 44
+PERFORMANCE_BUTTON_XS: tuple[int, ...] = (10, 140, 270, 400)
 
+# Charge mode table: five 104 x 40 tiles on the 40 px line.
 CHARGE_COLUMNS = 5
-CHARGE_BUTTON_WIDTH = 149
-CHARGE_BUTTON_HEIGHT = 64
+CHARGE_BUTTON_WIDTH = 104
+CHARGE_BUTTON_HEIGHT = 40
+CHARGE_BUTTON_Y = 40
+CHARGE_BUTTON_XS: tuple[int, ...] = (10, 118, 226, 334, 442)
 
-# Panel 3 -- battery charge limit. G-Helper's battery panel is one slider plus
-# the "100 %" button; Dell's Custom mode also needs a start threshold, so that
-# gets a compact extra control on the same row band (see
-# BATTERY_START_BUTTON_RECT).
-BATTERY_HEADER_RECT = Rect(
-    HEADER_X, BATTERY_HEADER_Y, HEADER_WIDTH, BATTERY_HEADER_HEIGHT
-)
-BATTERY_STOP_SLIDER_RECT = Rect(20, 56, 707, 36)
-BATTERY_FULL_BUTTON_RECT = Rect(728, 58, 73, 32)
-#: The Custom start-threshold stepper. The 80px slot at x = 728 in the slider
-#: row is already the "100 %" button (G-Helper's ``buttonBatteryFull``), so the
-#: start control uses the 20px strip directly underneath it, inside the 112px
-#: battery panel. It is a 73x18 action button that raises the start value by
-#: :data:`CHARGE_START_STEP`; it is enabled only in Custom mode.
-BATTERY_START_BUTTON_RECT = Rect(728, 92, 73, 18)
+# Panel 3 -- battery charge limit: the stop slider, the "100 %" button, and the
+# compact Custom start-threshold stepper stacked under it. Dell's Custom mode
+# needs a start threshold and the compact form has no room for another row, so
+# one click of that 52 x 14 button raises the start value by CHARGE_START_STEP.
+BATTERY_STOP_SLIDER_RECT = Rect(CONTENT_X, 38, 380, 22)
+BATTERY_FULL_BUTTON_RECT = Rect(398, 40, 52, 20)
+BATTERY_START_BUTTON_RECT = Rect(398, 58, 52, 14)
 #: How much one click of the compact start-threshold control adds.
 CHARGE_START_STEP = 5
 
-# Footer table: four equal 196x48 buttons (4 x 196 = 784 of the 787px table, the
-# three remaining pixels are the separators), and the 20px hint/status strip.
-FOOTER_TABLE_RECT = Rect(20, 10, 787, 58)
+# Footer: four 136 x 30 buttons, then the shared message/hint strip.
 FOOTER_COLUMNS = 4
-FOOTER_BUTTON_WIDTH = 196
-FOOTER_BUTTON_HEIGHT = 48
-FOOTER_BUTTON_Y = 15
-#: The hint/status line lives in the footer's otherwise-empty 20px bottom pad.
-#: It is also the ``_set_message`` surface, so errors stay visible on the main
-#: window without opening Extra.
-FOOTER_HINT_RECT = Rect(20, 68, 787, 20)
+FOOTER_BUTTON_WIDTH = 136
+FOOTER_BUTTON_HEIGHT = 30
+FOOTER_BUTTON_Y = 8
+FOOTER_BUTTON_XS: tuple[int, ...] = (10, 151, 292, 433)
+#: The hint/status line lives under the footer buttons. It is also the
+#: ``_set_message`` surface, so errors and click feedback ("Applying Quiet...")
+#: stay visible on the main window without opening Extra.
+FOOTER_HINT_RECT = Rect(CONTENT_X, 44, CONTENT_WIDTH, 18)
 
 # ---------------------------------------------------------------------------
 # Extra window geometry -- G-Helper's separate form for everything that does not
 # fit on the compact main window. Same width, same panel/header language.
 # ---------------------------------------------------------------------------
 EXTRA_CLIENT_WIDTH = CLIENT_WIDTH
-#: 11 + 168 + 168 + 162 + 11 = 520.
-EXTRA_CLIENT_HEIGHT = 520
+#: 10 + 110 + 150 + 140 + 10 = 420.
+EXTRA_CLIENT_HEIGHT = 420
 EXTRA_PANEL_STACK: tuple[tuple[str, int], ...] = (
-    ("panelExtraStartup", 168),
-    ("panelExtraDiagnostics", 168),
-    ("panelExtraAbout", 162),
+    ("panelExtraStartup", 110),
+    ("panelExtraDiagnostics", 150),
+    ("panelExtraAbout", 140),
 )
-EXTRA_HEADER_RECT = Rect(20, 20, 787, 40)
-#: G-Helper's ``checkStartup`` geometry, reused in the Extra form.
-EXTRA_STARTUP_CHECKBOX_RECT = Rect(20, 76, 216, 50)
-EXTRA_REAPPLY_RECT = Rect(250, 76, 240, 50)
-EXTRA_TOOL_BUTTON_WIDTH = 180
-EXTRA_TOOL_BUTTON_HEIGHT = 40
-EXTRA_TOOL_BUTTON_Y = 76
-#: Four equal tool buttons across the 787px inner width, 22px apart.
-EXTRA_TOOL_BUTTON_XS: tuple[int, ...] = (20, 222, 424, 626)
-EXTRA_VERSION_RECT = Rect(20, 20, 195, 40)
-EXTRA_PRIVILEGE_RECT = Rect(20, 72, 787, 60)
+EXTRA_HEADER_RECT = Rect(CONTENT_X, 8, CONTENT_WIDTH, 28)
+#: G-Helper's ``checkStartup`` toggles, re-flowed for the 560 px content width.
+EXTRA_STARTUP_CHECKBOX_RECT = Rect(CONTENT_X, 44, 260, 34)
+EXTRA_REAPPLY_RECT = Rect(280, 44, 290, 34)
+EXTRA_TOOL_BUTTON_WIDTH = 134
+EXTRA_TOOL_BUTTON_HEIGHT = 36
+EXTRA_TOOL_BUTTON_Y = 46
+#: Four equal tool buttons across the 560 px inner width, 8 px apart.
+EXTRA_TOOL_BUTTON_XS: tuple[int, ...] = (10, 152, 294, 436)
+EXTRA_VERSION_RECT = Rect(CONTENT_X, 44, 195, 28)
+EXTRA_PRIVILEGE_RECT = Rect(CONTENT_X, 76, CONTENT_WIDTH, 56)
 EXTRA_WINDOW_TITLE = f"{C.APP_DISPLAY_NAME} — Extra"
 
 #: How much taller the window becomes when the elevation banner is required.
-#: The compact 849x574 client area has no spare row for it, and the banner is a
+#: The compact 600x400 client area has no spare row for it, and the banner is a
 #: conditionally-shown safety affordance -- so it extends the window instead of
 #: silently clipping.
 ELEVATION_BANNER_HEIGHT = 76
-
-PERFORMANCE_HEADER_RECT = Rect(HEADER_X, HEADER_Y, HEADER_WIDTH, HEADER_HEIGHT)
-#: The charge panel's header is 16px down instead of G-Helper's 20, because the
-#: charge rows above it shrink from the design-time 208 to the compact 144.
-CHARGE_HEADER_RECT = Rect(HEADER_X, 16, HEADER_WIDTH, HEADER_HEIGHT)
 
 
 def column_widths(total: int, columns: int) -> tuple[int, ...]:
@@ -288,51 +283,50 @@ def extra_panel_origins() -> tuple[tuple[str, Rect], ...]:
     return stacked_panel_origins(EXTRA_PANEL_STACK)
 
 
+def row_rects(
+    xs: tuple[int, ...], y: int, width: int, height: int
+) -> tuple[Rect, ...]:
+    """Rects for one row of controls at the literal x positions the spec gives."""
+    return tuple(Rect(int(x), int(y), int(width), int(height)) for x in xs)
+
+
 def performance_button_rects() -> tuple[Rect, ...]:
-    return button_column_rects(
-        PERFORMANCE_TABLE_RECT,
-        PERFORMANCE_COLUMNS,
+    """The four 135 x 84 performance tiles at y = 44."""
+    return row_rects(
+        PERFORMANCE_BUTTON_XS,
+        PERFORMANCE_BUTTON_Y,
         PERFORMANCE_BUTTON_WIDTH,
         PERFORMANCE_BUTTON_HEIGHT,
     )
 
 
 def charge_button_rects() -> tuple[Rect, ...]:
-    return button_column_rects(
-        CHARGE_TABLE_RECT,
-        CHARGE_COLUMNS,
+    """The five 104 x 40 charge tiles at y = 40."""
+    return row_rects(
+        CHARGE_BUTTON_XS,
+        CHARGE_BUTTON_Y,
         CHARGE_BUTTON_WIDTH,
         CHARGE_BUTTON_HEIGHT,
     )
 
 
 def footer_button_rects() -> tuple[Rect, ...]:
-    """Rects for the four footer buttons: 4 x 196x48 plus 1px separators.
-
-    4 x 196 = 784 of the table's 787px, so the three spacers are one pixel each
-    and the row is exactly the "4 equal buttons 196x48" the compact layout
-    specifies (as opposed to the old 3-column row of 254x48 buttons).
-    """
-    table = FOOTER_TABLE_RECT
-    span = FOOTER_COLUMNS * FOOTER_BUTTON_WIDTH
-    gap = (table.width - span) // (FOOTER_COLUMNS - 1)
-    return tuple(
-        Rect(
-            table.x + index * (FOOTER_BUTTON_WIDTH + gap),
-            FOOTER_BUTTON_Y,
-            FOOTER_BUTTON_WIDTH,
-            FOOTER_BUTTON_HEIGHT,
-        )
-        for index in range(FOOTER_COLUMNS)
+    """The four 136 x 30 footer buttons at y = 8."""
+    return row_rects(
+        FOOTER_BUTTON_XS,
+        FOOTER_BUTTON_Y,
+        FOOTER_BUTTON_WIDTH,
+        FOOTER_BUTTON_HEIGHT,
     )
 
 
 def extra_tool_button_rects() -> tuple[Rect, ...]:
     """Rects for the extra window's Doctor/Diagnose/BIOS/Updates buttons."""
-    return tuple(
-        Rect(x, EXTRA_TOOL_BUTTON_Y, EXTRA_TOOL_BUTTON_WIDTH,
-             EXTRA_TOOL_BUTTON_HEIGHT)
-        for x in EXTRA_TOOL_BUTTON_XS
+    return row_rects(
+        EXTRA_TOOL_BUTTON_XS,
+        EXTRA_TOOL_BUTTON_Y,
+        EXTRA_TOOL_BUTTON_WIDTH,
+        EXTRA_TOOL_BUTTON_HEIGHT,
     )
 
 
@@ -598,12 +592,21 @@ CHARGE_MODE_ACCENTS: dict[ChargeMode, str] = {
 #:
 #: The read is a multi-second WMI round trip (about 5 s on the test unit, and it
 #: may go through the privileged helper), so repeating it on every poll would
-#: keep the window permanently busy. Twelve polls is roughly once a minute at the
-#: default five-second interval -- frequent enough that a mode changed in Dell
+#: keep the window permanently busy. Five polls is roughly once a minute at the
+#: 12-second GUI poll interval -- frequent enough that a mode changed in Dell
 #: Power Manager is picked up, infrequent enough not to hammer the firmware.
 #: ``HelperWindow._thermal_refresh_every`` is set from this in the constructor and
 #: may be overridden (0 disables re-reading entirely, which tests use).
-THERMAL_MODE_REFRESH_POLLS = 12
+THERMAL_MODE_REFRESH_POLLS = 5
+
+#: Minimum spacing between background status polls, in seconds.
+#:
+#: The GUI does not poll quickly: a poll is a firmware read and the user does not
+#: need battery/temperature values refreshed every five seconds. ``service``
+#: settings still carry ``refresh_seconds`` (default 5, and the CLI uses it); the
+#: GUI enforces this floor so a stale/default setting cannot make the window poll
+#: five times more often than it should.
+GUI_POLL_MIN_SECONDS = 12
 
 
 def _normalise(value) -> str:
@@ -661,7 +664,21 @@ class HelperWindow:
         self._closing = False
         self._refresh_in_flight = False
         self._refresh_handle = None
+        # The one slot that may carry a *write*. Polls never take it, so a click
+        # can never be refused because a slow status read is in flight.
         self._busy = False
+        # User actions that arrived while a write was in flight. They are shown
+        # as pending immediately and run in order once the slot frees up; a
+        # click is never silently dropped and never fights a poll for the slot.
+        self._pending_writes: list[tuple[Callable[[], object], Callable]] = []
+        # Set when the periodic status poll is being held back while a write is
+        # in flight; cleared (and the timer restarted) when the slot frees up.
+        self._poll_deferred = False
+        # The one-time capability probe. It is a cold firmware enumeration, so it
+        # is started once on a read worker and its result feeds the capability
+        # gating; status polls themselves never trigger it.
+        self._capabilities_probed = False
+        self._capabilities_probe_in_flight = False
         self._photo = None
         # Whether the conditional elevation banner has grown the window; the
         # placement helper needs the current height to keep the window above the
@@ -730,7 +747,16 @@ class HelperWindow:
         self._build()
         self._wire_tray(use_tray)
         self._sync_from_service()
-        self._refresh_async()
+        # The capability probe is the one genuinely cold read (a full BIOS
+        # attribute enumeration, ~28 s with real backends). It must never be
+        # part of a status poll: the poll only consumes the service's cache. Run
+        # it once, off the UI thread and out of the write slot, then start the
+        # first plain status poll when it finishes.
+        self._capabilities_probed = service.cached_capabilities() is not None
+        if self._capabilities_probed:
+            self._refresh_async()
+        else:
+            self._probe_capabilities_async()
         # NOTE: deliberately no _refresh_thermal() here. See _apply_status.
 
     # -- construction -----------------------------------------------------
@@ -773,9 +799,11 @@ class HelperWindow:
             panel,
             palette=p,
             title="Performance Mode",
-            width=HEADER_WIDTH,
-            height=HEADER_HEIGHT,
+            width=PERFORMANCE_HEADER_RECT.width,
+            height=PERFORMANCE_HEADER_RECT.height,
             icon="gauge",
+            icon_px=theme.HEADER_ICON_PX,
+            font_pt=theme.TITLE_FONT_PT,
         )
         self._set_header_value(self._performance_header, "—")
         self._place(self._performance_header, PERFORMANCE_HEADER_RECT)
@@ -792,6 +820,9 @@ class HelperWindow:
                 width=PERFORMANCE_BUTTON_WIDTH,
                 height=PERFORMANCE_BUTTON_HEIGHT,
                 icon="gauge",
+                font_px=theme.CAPTION_FONT_PX,
+                icon_px=theme.MODE_ICON_PX,
+                radius=theme.BUTTON_RADIUS_COMPACT,
             )
             self._place(button, rect)
             self._thermal_buttons[name] = button
@@ -802,9 +833,11 @@ class HelperWindow:
             panel,
             palette=p,
             title="Charge Mode",
-            width=HEADER_WIDTH,
-            height=HEADER_HEIGHT,
+            width=CHARGE_HEADER_RECT.width,
+            height=CHARGE_HEADER_RECT.height,
             icon="battery",
+            icon_px=theme.HEADER_ICON_PX,
+            font_pt=theme.TITLE_FONT_PT,
         )
         self._set_header_value(self._charge_header, "—")
         self._place(self._charge_header, CHARGE_HEADER_RECT)
@@ -821,6 +854,9 @@ class HelperWindow:
                 width=CHARGE_BUTTON_WIDTH,
                 height=CHARGE_BUTTON_HEIGHT,
                 icon="battery",
+                font_px=theme.CAPTION_FONT_PX,
+                icon_px=theme.ACTION_ICON_PX,
+                radius=theme.BUTTON_RADIUS_COMPACT,
             )
             self._place(button, rect)
             self._charge_buttons[mode] = button
@@ -833,8 +869,10 @@ class HelperWindow:
             title="Battery Charge Limit",
             variant="battery",
             icon="battery",
-            width=HEADER_WIDTH,
-            height=BATTERY_HEADER_HEIGHT,
+            width=BATTERY_HEADER_RECT.width,
+            height=BATTERY_HEADER_RECT.height,
+            icon_px=theme.HEADER_ICON_PX,
+            font_pt=theme.TITLE_FONT_PT,
         )
         self._set_header_value(self._battery_header, "—")
         self._place(self._battery_header, BATTERY_HEADER_RECT)
@@ -872,12 +910,12 @@ class HelperWindow:
             command=self._on_charge_full,
             width=BATTERY_FULL_BUTTON_RECT.width,
             height=BATTERY_FULL_BUTTON_RECT.height,
-            icon="battery",
+            font_px=theme.SMALL_FONT_PX,
+            radius=theme.BUTTON_RADIUS_COMPACT,
         )
         self._place(self._battery_full_button, BATTERY_FULL_BUTTON_RECT)
 
-        # Compact start-threshold stepper. The 80px slot beside the slider is
-        # G-Helper's "100 %" button, so this uses the strip under it; one click
+        # Compact start-threshold stepper under the "100 %" button; one click
         # raises the start value by CHARGE_START_STEP. Enabled only in Custom
         # mode (see _update_threshold_state).
         self._start_button = widgets.ActionButton(
@@ -888,7 +926,8 @@ class HelperWindow:
             width=BATTERY_START_BUTTON_RECT.width,
             height=BATTERY_START_BUTTON_RECT.height,
             secondary=True,
-            font_px=9,
+            font_px=theme.SMALL_FONT_PX,
+            radius=theme.BUTTON_RADIUS_COMPACT,
         )
         self._place(self._start_button, BATTERY_START_BUTTON_RECT)
         try:
@@ -929,7 +968,7 @@ class HelperWindow:
             activebackground=self.palette.form_back,
             activeforeground=self.palette.fore_main,
             selectcolor=self.palette.button_second,
-            font=("Segoe UI", 9),
+            font=("Segoe UI", theme.TITLE_FONT_PT),
             anchor="w",
             highlightthickness=0,
             bd=0,
@@ -939,8 +978,8 @@ class HelperWindow:
 
     def _build_footer(self, panel) -> None:
         p = self.palette
-        # Four equal 196x48 footer buttons, like G-Helper's docked footer row.
-        # "Apply saved" replaces the old middle "Refresh" (the poll already
+        # Four 136x30 footer buttons, scaled down from G-Helper's docked footer
+        # row. "Apply saved" replaces the old middle "Refresh" (the poll already
         # refreshes); "Extra…" opens the second form that carries everything
         # that does not fit on this compact window.
         specs = (
@@ -959,16 +998,21 @@ class HelperWindow:
                 width=rect.width,
                 height=rect.height,
                 icon=icon,
+                font_px=theme.CAPTION_FONT_PX,
+                icon_px=theme.ACTION_ICON_PX,
+                radius=theme.BUTTON_RADIUS_COMPACT,
             )
             self._place(button, rect)
             self._footer_buttons[caption] = button
 
-        # The footer's 20px strip is both the hint line and the transient
+        # The footer's 18px strip is both the hint line and the transient
         # message/status surface: this project's honesty rules need somewhere to
         # say "stored and read back", and errors must stay visible without
         # opening Extra. One label carries whichever was written last.
         self._message_var = self.tk.StringVar(value="")
-        self._thermal_hint = widgets.Hint(panel, palette=p)
+        self._thermal_hint = widgets.Hint(
+            panel, palette=p, font_px=theme.SMALL_FONT_PX
+        )
         try:
             self._thermal_hint.configure(
                 wraplength=FOOTER_HINT_RECT.width,
@@ -988,8 +1032,9 @@ class HelperWindow:
 
         G-Helper keeps its main form compact and moves everything that does not
         apply to the machine into a separate form opened from a button. This is
-        that form: same 849px width, same 11px padding, same panel/header
-        language and palette, so it reads as part of the same window.
+        that form: same 600 px width as the main window, same 10 px padding,
+        same panel/header language and palette, so it reads as part of the same
+        window.
         """
         tk = self.tk
         p = self.palette
@@ -1020,9 +1065,11 @@ class HelperWindow:
             panel,
             palette=p,
             title="Startup",
-            width=HEADER_WIDTH,
-            height=HEADER_HEIGHT,
+            width=EXTRA_HEADER_RECT.width,
+            height=EXTRA_HEADER_RECT.height,
             icon="power",
+            icon_px=theme.HEADER_ICON_PX,
+            font_pt=theme.TITLE_FONT_PT,
         )
         self._place(header, EXTRA_HEADER_RECT)
 
@@ -1049,14 +1096,16 @@ class HelperWindow:
             panel,
             palette=p,
             title="Diagnostics",
-            width=HEADER_WIDTH,
-            height=HEADER_HEIGHT,
+            width=EXTRA_HEADER_RECT.width,
+            height=EXTRA_HEADER_RECT.height,
             icon="dot",
+            icon_px=theme.HEADER_ICON_PX,
+            font_pt=theme.TITLE_FONT_PT,
         )
         self._place(header, EXTRA_HEADER_RECT)
 
         # The four utility actions that used to sit in the main window's version
-        # row. Same handlers and same service calls, just a roomier form.
+        # row. Same handlers and same service calls, just a separate form.
         specs = (
             ("Doctor", self._show_doctor),
             ("Diagnose WMI", self._show_diagnosis),
@@ -1072,7 +1121,8 @@ class HelperWindow:
                 command=command,
                 width=rect.width,
                 height=rect.height,
-                font_px=9,
+                font_px=theme.CAPTION_FONT_PX,
+                radius=theme.BUTTON_RADIUS_COMPACT,
             )
             self._place(button, rect)
             self._extra_buttons[caption] = button
@@ -1085,9 +1135,11 @@ class HelperWindow:
             panel,
             palette=p,
             title="About",
-            width=HEADER_WIDTH,
-            height=HEADER_HEIGHT,
+            width=EXTRA_HEADER_RECT.width,
+            height=EXTRA_HEADER_RECT.height,
             icon="dot",
+            icon_px=theme.HEADER_ICON_PX,
+            font_pt=theme.TITLE_FONT_PT,
         )
         self._place(header, EXTRA_HEADER_RECT)
 
@@ -1096,7 +1148,7 @@ class HelperWindow:
             text=f"v{C.APP_VERSION}",
             bg=p.form_back,
             fg=p.fore_main,
-            font=("Segoe UI", 9),
+            font=("Segoe UI", theme.TITLE_FONT_PT),
             anchor="w",
             padx=5,
         )
@@ -1110,7 +1162,7 @@ class HelperWindow:
             text="",
             bg=p.form_back,
             fg=p.fore_dim,
-            font=("Segoe UI", 8),
+            font=("Segoe UI", theme.TITLE_FONT_PT),
             anchor="w",
             justify="left",
             wraplength=EXTRA_PRIVILEGE_RECT.width,
@@ -1215,7 +1267,7 @@ class HelperWindow:
     def _grow_window_for_banner(self) -> None:
         """Make room for the conditional elevation banner.
 
-        The ported layout is exactly 574px tall, so clipping the banner would
+        The ported layout is exactly 400px tall, so clipping the banner would
         silently remove the only way to fix a firmware access-denied state. Only
         the abnormal case grows the window, and it is re-placed afterwards so it
         keeps sitting above the tray rather than growing off the bottom edge.
@@ -1376,6 +1428,48 @@ class HelperWindow:
                 pass
 
     # -- capability-driven control states ---------------------------------
+    # -- capability probe (once, off the poll path) ------------------------
+    def _probe_capabilities_async(self) -> None:
+        """Probe the firmware's capabilities once, off the UI thread.
+
+        The probe is the one genuinely cold read: it enumerates every BIOS
+        attribute (about 28 s with real backends) and then the charge state is
+        read for the first time. Running it inside the status poll made the first
+        poll take half a minute and made the window look stuck; running it on the
+        periodic timer would be worse. So it runs exactly once, on a read worker
+        -- never the write slot, so a click during the probe still starts at
+        once -- and the first status poll is started when it finishes.
+
+        Capability facts cannot change while the app runs, so a failure only
+        means the gating is skipped this session; it is reported, not retried.
+        """
+        if getattr(self, "_closing", False):
+            return
+        if getattr(self, "_capabilities_probed", False):
+            return
+        if getattr(self, "_capabilities_probe_in_flight", False):
+            return
+        self._capabilities_probe_in_flight = True
+
+        def done(caps, error) -> None:
+            try:
+                if error is not None:
+                    self._set_message(
+                        f"Could not read hardware capabilities: {error}",
+                        severity="warn",
+                    )
+                else:
+                    self._capabilities_probed = caps is not None
+                    self._apply_capabilities(caps)
+                    self._maybe_offer_elevation(caps)
+            finally:
+                self._capabilities_probe_in_flight = False
+                # Whether the probe succeeded or not, cached status values are
+                # still worth showing: start the plain poll now.
+                self._refresh_async()
+
+        self._run_read(lambda: self.service.capabilities(refresh=True), done)
+
     def _apply_capabilities(self, caps) -> None:
         """Disable options the firmware does not support, once we know.
 
@@ -1502,6 +1596,54 @@ class HelperWindow:
         except Exception:  # noqa: BLE001 - the window may be gone
             pass
 
+    # -- instant click feedback -------------------------------------------
+    def _set_button_pending(self, button, pending: bool) -> None:
+        """Toggle a control's pending look, tolerating a stand-in without it."""
+        if button is None:
+            return
+        try:
+            button.set_pending(bool(pending))
+        except Exception:  # noqa: BLE001 - widget may be gone or a stand-in
+            pass
+
+    def _begin_click(
+        self, message: str, *buttons, queueable: bool = True
+    ) -> None:
+        """Show a click's pending state and message before any work starts.
+
+        Called at the very top of every click handler, on the UI thread, before a
+        worker thread exists: the widgets redraw and the message strip says what
+        is happening within the same Tk frame. If a write is already in flight
+        the action is queued, and the strip says so immediately; the pending look
+        stays until the write's completion callback clears it.
+
+        ``queueable=False`` is for read-only actions (a network check, a report)
+        that never enter the write queue.
+        """
+        for button in buttons:
+            self._set_button_pending(button, True)
+        busy = getattr(self, "_busy", False) or getattr(self, "_pending_writes", None)
+        if queueable and busy:
+            self._set_message(f"Queued: {message}", severity="info")
+        else:
+            self._set_message(message, severity="info")
+
+    def _end_click(self, *buttons) -> None:
+        """Clear the pending look; the write has finished, one way or another."""
+        for button in buttons:
+            self._set_button_pending(button, False)
+
+    def _thermal_button(self, name: str):
+        """The mode tile for ``name``, or None if the window is not built."""
+        return getattr(self, "_thermal_buttons", {}).get(name)
+
+    def _charge_button(self, mode):
+        """The charge tile for ``mode``, or None if the window is not built."""
+        try:
+            return getattr(self, "_charge_buttons", {}).get(mode)
+        except TypeError:  # pragma: no cover - odd stand-in mapping
+            return None
+
     def _set_thermal_hint(self, text: str) -> None:
         hint = getattr(self, "_thermal_hint", None)
         if hint is None:
@@ -1510,7 +1652,7 @@ class HelperWindow:
             hint.set_text(text)
         except Exception:  # noqa: BLE001
             return
-        # The same 20px strip carries severity-coloured _set_message output, so
+        # The same 18px strip carries severity-coloured _set_message output, so
         # restoring the hint's own subdued colour keeps a normal hint from
         # inheriting an earlier error's red/green.
         colour = getattr(getattr(self, "palette", None), "fore_dim", None)
@@ -1549,6 +1691,12 @@ class HelperWindow:
     def _on_thermal_mode_selected(self, target: str | None = None) -> None:
         """Apply a thermal mode, reverting the display if it is refused.
 
+        The clicked tile is marked *pending* and the message strip is updated
+        before the write is queued, so the click is visibly acknowledged at once.
+        The pending mark is cleared by the completion callback whichever way the
+        write ends. Selection stays untouched: only the firmware's report may
+        mark a mode as active.
+
         ``target`` is passed explicitly rather than read from ``_thermal_var``:
         the variable is a leftover from when these were radio buttons, and
         reading it here meant a click could act on an empty value.
@@ -1556,33 +1704,42 @@ class HelperWindow:
         target = target or self._thermal_var.get()
         if not target:
             return
+        button = self._thermal_button(target)
+        # Feedback first: both of these run before any thread is started.
+        self._begin_click(f"Applying {target}…", button)
         self._set_thermal_hint(f"Applying {target}...")
 
         def done(result, error) -> None:
-            if error is not None:
-                self._set_thermal_hint(f"{target} was not changed: {error}")
-                # Re-read the firmware rather than guessing: the write may have
-                # been refused or may have landed and failed verification, and
-                # only the firmware's report can say which mode is really active.
-                self._refresh_thermal()
-                return
-            self._apply_thermal_result(result)
-            name = getattr(result, "current_mode_name", None) or target
-            # A successful write means the mode read back, not that the firmware
-            # acted on it: say "stored and read back", matching the CLI, and keep
-            # the effect unclaimed.
-            self._set_message(
-                f"Thermal mode stored and read back: {name} "
-                "(effect unconfirmed on this hardware).",
-                severity="ok",
-            )
+            try:
+                if error is not None:
+                    self._set_thermal_hint(f"{target} was not changed: {error}")
+                    # Re-read the firmware rather than guessing: the write may
+                    # have been refused or may have landed and failed
+                    # verification, and only the firmware's report can say which
+                    # mode is really active.
+                    self._refresh_thermal()
+                    return
+                self._apply_thermal_result(result)
+                name = getattr(result, "current_mode_name", None) or target
+                # A successful write means the mode read back, not that the
+                # firmware acted on it: say "stored and read back", matching the
+                # CLI, and keep the effect unclaimed.
+                self._set_message(
+                    f"Thermal mode stored and read back: {name} "
+                    "(effect unconfirmed on this hardware).",
+                    severity="ok",
+                )
+            finally:
+                self._end_click(button)
 
-        # If the worker slot is busy the write never starts, so say so and show
-        # the true state instead of leaving "Applying ..." on screen.
+        # A write is never refused because the worker slot is busy: it queues and
+        # the pending state above already shows that. It can only not start when
+        # the window is closing.
         started = self._run_async(lambda: self.service.set_thermal_mode(target), done)
         if not started:
+            self._end_click(button)
             self._set_thermal_hint(
-                "Still finishing the previous request; the thermal mode was not changed."
+                "The window is closing; the thermal mode was not changed."
             )
             self._refresh_thermal()
 
@@ -1634,8 +1791,22 @@ class HelperWindow:
         seconds, and two overlapping reads through the privileged helper are the
         contention case the helper cannot serve. The flag is released in a
         ``finally`` so one failed read cannot stop every later refresh.
+
+        The read never holds the write slot, but it *does* yield to a write in
+        flight: a firmware read and a firmware write through the helper at the
+        same time is exactly the contention this path must avoid. When it is
+        skipped, ``_thermal_read_done`` is cleared so the next poll retries.
         """
         if getattr(self, "_closing", False):
+            return
+        if getattr(self, "_busy", False) or getattr(
+            self, "_capabilities_probe_in_flight", False
+        ):
+            # A firmware write or the one-time cold capability probe is already
+            # using the interface; do not stack another multi-second read on it.
+            # The next poll retries because _thermal_read_done is cleared.
+            log.debug("deferring a thermal read; the interface is busy")
+            self._thermal_read_done = False
             return
         if getattr(self, "_thermal_read_in_flight", False):
             log.debug("skipping a thermal re-read; one is already in flight")
@@ -1644,6 +1815,11 @@ class HelperWindow:
 
         def done(result, error) -> None:
             try:
+                if getattr(self, "_busy", False):
+                    # The value is already stale: a write has started since this
+                    # read did. Do not repaint the buttons with it.
+                    self._thermal_read_done = False
+                    return
                 if error is not None:
                     self._set_thermal_hint(f"Thermal mode unavailable: {error}")
                     self._disable_thermal_group()
@@ -1737,8 +1913,8 @@ class HelperWindow:
 
         The hint line is shared with the thermal description. Only rewrite it when
         the charge mode actually changed, so a periodic status poll cannot erase a
-        thermal hint (e.g. the mode just read back from firmware) every five
-        seconds.
+        thermal hint (e.g. the mode just read back from firmware) on the next
+        poll.
         """
         mode = ChargeMode.from_token(self._charge_var.get())
         text = mode.description if mode else ""
@@ -1838,11 +2014,13 @@ class HelperWindow:
         self._start_value = nxt
         self._update_start_button_text()
         self._set_thermal_hint(f"Start threshold: {nxt} % (stop {stop} %).")
-        self._on_apply_charge(target=ChargeMode.CUSTOM)
+        self._on_apply_charge(target=ChargeMode.CUSTOM, source=self._start_button)
 
     def _on_charge_full(self) -> None:
         """G-Helper's ``buttonBatteryFull``: set the limit to 100 % (Standard)."""
-        self._select_charge_mode(ChargeMode.STANDARD)
+        self._select_charge_mode(
+            ChargeMode.STANDARD, source=getattr(self, "_battery_full_button", None)
+        )
 
     def _on_reset_default(self) -> None:
         """G-Helper's "Reset to default": clear saved app settings and re-read.
@@ -1906,18 +2084,17 @@ class HelperWindow:
         for warning in status.warnings:
             self._set_message(warning, severity="warn")
 
-        # The thermal read is started here, not in __init__. Every async write
-        # goes through _run_async, which refuses to start while _busy is set, so
-        # calling it right after _refresh_async() silently dropped it -- the mode
-        # buttons then never showed which mode was active. Chaining it off the
-        # first completed refresh means the slot is free.
+        # The thermal read is started here, not in __init__. The write slot is
+        # free once a poll's result has been delivered, so chaining it off the
+        # first completed refresh means the initial thermal read actually runs
+        # instead of being deferred behind the startup probe.
         #
         # Re-read periodically: the mode can be changed in Dell Power Manager too,
         # so a one-shot read left the wrong button highlighted forever.
         self._maybe_refresh_thermal()
 
     def _set_message(self, text: str, *, severity: str = "info") -> None:
-        """Write the transient status/error line in the footer's 20px strip.
+        """Write the transient status/error line in the footer's 18px strip.
 
         It shares that strip with the mode hint (``_set_thermal_hint``), so the
         last writer wins: errors stay visible on the compact main window without
@@ -1969,26 +2146,26 @@ class HelperWindow:
     ) -> bool:
         """Run ``work`` off the UI thread, then deliver the result on it.
 
-        Returns whether the work was actually started.
+        Returns whether the work was accepted.
 
-        There is one worker slot, and two very different kinds of caller:
+        The arbitration is deliberately asymmetric, because the two callers are
+        not equal:
 
-        * a **user action** (a click) must be honoured. Dropping it is the worst
-          outcome available, because the button has already redrawn itself as
-          selected while nothing happened -- which looks like the setting
-          silently failing.
-        * a **background poll** is optional. The periodic status refresh runs
-          every few seconds and holds the slot for the whole time, so with one
-          shared slot a click landing during a poll was refused. That is exactly
-          how the thermal buttons appeared dead.
+        * a **user action** (a click) is never refused. While another write is in
+          flight it is queued, not dropped: its pending state and message were
+          already painted by :meth:`_begin_click`, and the queue runs it as soon
+          as the slot frees. A click therefore can never be lost, and it never
+          has to fight a poll for the slot.
+        * a **background poll** is optional and read-only. It does not take the
+          write slot at all. If a write is in flight it skips this tick and
+          reschedules, so a slow ``status()`` can no longer make a button look
+          dead -- the exact "click does nothing" behaviour this window must not
+          have.
 
-        So a poll yields to whatever else is running and simply waits for its next
-        tick; a user action is never refused by a poll.
-
-        ``on_abandoned`` is called when the work is *not* started, or when its
-        result can never be delivered (the window is going away). Callers that
-        keep their own in-flight flag -- :meth:`_refresh_async` does -- need this
-        so a dropped job cannot leave that flag set forever.
+        ``on_abandoned`` is called when the work cannot start (closing window, or
+        a poll skipping its tick) or when its result can never be delivered.
+        Callers that keep their own in-flight flag -- :meth:`_refresh_async` does
+        -- need this so a dropped job cannot leave that flag set forever.
         """
         def abandoned() -> None:
             if on_abandoned is not None:
@@ -1997,19 +2174,52 @@ class HelperWindow:
                 except Exception:  # noqa: BLE001 - cleanup must not mask the cause
                     log.debug("abandon-cleanup callback failed", exc_info=True)
 
-        if self._busy:
-            if background_poll:
-                log.debug("skipping a background poll; the worker slot is in use")
-                abandoned()
-                return False
-            # A user action. Tell them, and do not pretend it started.
-            self._set_message(
-                "Still finishing the previous request; try again in a moment.",
-                severity="warn",
-            )
+        if getattr(self, "_closing", False):
             abandoned()
             return False
+        if background_poll:
+            if self._busy or getattr(self, "_pending_writes", None):
+                log.debug("skipping a background poll; a write owns the worker slot")
+                abandoned()
+                return False
+            # Read-only: no slot, so it cannot block a click that arrives while
+            # it is running.
+            self._start_worker(work, on_done, abandoned, owned=False)
+            return True
+        if self._busy:
+            # Queue behind the in-flight write. The click already painted itself
+            # pending and wrote its message, so acceptance is visible immediately.
+            self._pending_writes.append((work, on_done))
+            self._pause_polls()
+            log.debug("queued a user action behind the in-flight write")
+            return True
         self._busy = True
+        self._pause_polls()
+        try:
+            self._start_worker(work, on_done, abandoned, owned=True)
+        except Exception as exc:  # noqa: BLE001 - thread creation itself failed
+            # The worker never started, so release the slot by hand: otherwise
+            # the window would refuse every later request. The delivery-failure
+            # equivalent is handled in _start_worker.
+            self._busy = False
+            abandoned()
+            log.warning("could not start a worker thread: %s", exc)
+            self._pump_write_queue()
+            return False
+        return True
+
+    def _start_worker(self, work, on_done, abandoned, *, owned: bool) -> None:
+        """Start the worker thread for one accepted job.
+
+        ``owned`` jobs hold the single write slot, so their delivery goes through
+        :meth:`_finish` (release slot, run callback, pump the queue). Read-only
+        jobs are unowned: their callback runs directly and the slot is untouched.
+        """
+        def deliver(result, error) -> None:
+            if owned:
+                self._finish(on_done, result, error)
+            else:
+                on_done(result, error)
 
         def runner() -> None:
             try:
@@ -2018,36 +2228,84 @@ class HelperWindow:
             except Exception as exc:  # noqa: BLE001 - surfaced to the user
                 result, error = None, exc
             try:
-                self.root.after(0, lambda: self._finish(on_done, result, error))
+                self.root.after(0, lambda: deliver(result, error))
             except Exception as exc:  # noqa: BLE001 - window may be gone
-                # Reaching here means the result can never be delivered, so the
-                # busy flag must be cleared by hand -- otherwise the window is
-                # wedged forever, silently refusing every later request with
-                # "Still working on the previous request...".
-                self._busy = False
+                # The result can never be delivered; the slot must be released
+                # by hand or every later request would wait on a dead write.
+                if owned:
+                    self._busy = False
                 abandoned()
-                log.warning("could not deliver result to the UI thread: %s", exc)
+                log.warning("could not deliver a result to the UI thread: %s", exc)
+                if owned:
+                    self._pump_write_queue()
 
         threading.Thread(target=runner, name="xps-helper-work", daemon=True).start()
-        return True
 
     def _finish(self, on_done, result, error) -> None:
+        """Release the write slot, report the outcome, then run the next click."""
         self._busy = False
-        on_done(result, error)
+        try:
+            on_done(result, error)
+        finally:
+            self._pump_write_queue()
+
+    def _pump_write_queue(self) -> None:
+        """Start the next queued click, or let the periodic poll resume."""
+        if getattr(self, "_closing", False):
+            try:
+                self._pending_writes.clear()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        if self._busy:
+            return
+        pending = getattr(self, "_pending_writes", None)
+        if pending:
+            work, on_done = pending.pop(0)
+            self._busy = True
+            self._start_worker(work, on_done, lambda: None, owned=True)
+            return
+        self._resume_polls()
+
+    def _pause_polls(self) -> None:
+        """Hold the periodic status poll back while a write is in flight.
+
+        Polls cannot block a click either way; stopping them for the duration of
+        a write just keeps two firmware accesses from contending for the same
+        helper/serial link. The timer restarts when the queue drains.
+        """
+        self._poll_deferred = True
+        handle = getattr(self, "_refresh_handle", None)
+        if handle is None:
+            return
+        try:
+            self.root.after_cancel(handle)
+        except Exception:  # noqa: BLE001 - window may be gone
+            pass
+        self._refresh_handle = None
+
+    def _resume_polls(self) -> None:
+        """Restart the deferred status poll once no write is queued or running."""
+        if not getattr(self, "_poll_deferred", False):
+            return
+        self._poll_deferred = False
+        self._schedule_refresh()
 
     def _run_read(
         self,
         work: Callable[[], object],
         on_done: Callable[[object, Exception | None], None],
     ) -> None:
-        """Run a read-only job without claiming the action slot.
+        """Run a read-only job without claiming the write slot.
 
         Reads are frequent and slow -- the initial capability probe takes about
         8 seconds and a thermal read about 5 -- and they change nothing. Letting
         them hold the single worker slot meant a click could arrive while a read
         was in flight and be refused, which the user experiences as a button that
-        does nothing. Reads therefore do not serialise against anything; only
-        writes and settings changes claim the slot.
+        does nothing. Reads therefore never serialise against clicks; only writes
+        claim the slot. Every read that matters for arbitration goes through
+        :meth:`_run_async` with ``background_poll=True``; this helper remains for
+        one-off report/network reads where no queueing is needed.
         """
 
         def runner() -> None:
@@ -2071,28 +2329,31 @@ class HelperWindow:
             return
         self._refresh_in_flight = True
 
-        # Only the first refresh re-probes the firmware. A probe means enumerating
-        # every BIOS attribute, which on the tested laptop costs about 8 seconds;
-        # repeating that on each periodic tick would leave the window permanently
-        # busy and never settled. Capabilities cannot change while the app is
-        # running anyway.
-        first_probe = self.service.cached_capabilities() is None
-
+        # The poll is cache-only. It never asks the service to re-probe: the
+        # capability enumeration happens once at startup in
+        # :meth:`_probe_capabilities_async`, and a status read is just the
+        # service's cached charge/telemetry snapshot. With the real backends
+        # that makes a warm poll effectively free; the cold one-time cost lives
+        # off this path.
         def work():
-            return self.service.status(refresh_caps=first_probe)
+            return self.service.status()
 
         def abandon() -> None:
-            # The poll was dropped (worker slot busy) or its result can never be
-            # delivered. Releasing the flag here is essential: it used to stay set
-            # forever, so every later refresh saw "already in flight", re-scheduled
-            # itself and never polled -- the status panel froze on stale values
-            # for the rest of the session (review finding 3.2).
+            # The poll was dropped (a write owns the slot) or its result can never
+            # be delivered. Releasing the flag here is essential: it used to stay
+            # set forever, so every later refresh saw "already in flight",
+            # re-scheduled itself and never polled -- the status panel froze on
+            # stale values for the rest of the session (review finding 3.2).
             self._refresh_in_flight = False
             self._schedule_refresh()
 
         def done(result, error) -> None:
             try:
-                if error is None and isinstance(result, SystemStatus):
+                if self._busy or getattr(self, "_pending_writes", None):
+                    # A write started while this read was in flight; its result is
+                    # stale and repainting from it would fight the pending state.
+                    log.debug("status poll finished during a write; keeping its state")
+                elif error is None and isinstance(result, SystemStatus):
                     self._apply_status(result)
                 elif error is not None:
                     self._set_message(f"Could not read status: {error}", severity="error")
@@ -2109,11 +2370,31 @@ class HelperWindow:
     def _schedule_refresh(self) -> None:
         if self._closing:
             return
-        interval_ms = max(1, self.service.settings.refresh_seconds) * 1000
+        if self._busy or getattr(self, "_pending_writes", None):
+            # A click is doing something; restart the poll when it is done rather
+            # than polling at the same time.
+            self._poll_deferred = True
+            return
+        # The GUI floor is deliberately slower than the service default: twelve
+        # seconds between polls is enough for battery/temperature context and
+        # leaves the firmware/helper alone the rest of the time. An explicit
+        # slower user value is still honoured.
+        interval = max(
+            GUI_POLL_MIN_SECONDS, max(1, int(self.service.settings.refresh_seconds))
+        )
+        handle = getattr(self, "_refresh_handle", None)
+        if handle is not None:
+            try:
+                self.root.after_cancel(handle)
+            except Exception:  # noqa: BLE001 - the callback may already have fired
+                pass
+            self._refresh_handle = None
         try:
             # Kept so shutdown can cancel it: a callback still queued when the
             # window is destroyed raises inside Tk's callback dispatcher.
-            self._refresh_handle = self.root.after(interval_ms, self._refresh_async)
+            self._refresh_handle = self.root.after(
+                interval * 1000, self._refresh_async
+            )
         except Exception:  # noqa: BLE001
             pass
 
@@ -2152,7 +2433,7 @@ class HelperWindow:
         self._update_hints()
         self._update_threshold_state()
 
-    def _select_charge_mode(self, mode) -> None:
+    def _select_charge_mode(self, mode, *, source=None) -> None:
         """Select a charge mode; apply it when it needs no thresholds.
 
         Accepts either a ``ChargeMode`` or its string value: the buttons pass
@@ -2165,6 +2446,10 @@ class HelperWindow:
         other mode is applied immediately, and is marked selected only after the
         write succeeds -- the old code marked the click before trying, so a
         refused write left the window showing a setting that was never stored.
+
+        ``source`` is the widget that was clicked when it is not one of the charge
+        tiles (the "100 %" button, the start stepper); it is shown pending as
+        well, so clicking anything always produces an immediate visual change.
         """
         try:
             target = mode if isinstance(mode, ChargeMode) else ChargeMode(str(mode))
@@ -2179,9 +2464,9 @@ class HelperWindow:
         # is the state indicator and may only show a mode the firmware has
         # actually stored. Reverted by _restore_charge_state if the write fails.
         self._charge_var.set(target.value)
-        self._on_apply_charge(target=target)
+        self._on_apply_charge(target=target, source=source)
 
-    def _on_apply_charge(self, target: ChargeMode | None = None) -> None:
+    def _on_apply_charge(self, target: ChargeMode | None = None, *, source=None) -> None:
         """Apply (and verify) a charge mode, marking it only on success."""
         mode = target or ChargeMode.from_token(self._charge_var.get())
         if mode is None:
@@ -2196,35 +2481,55 @@ class HelperWindow:
                 self._set_message("Thresholds must be whole numbers.", severity="error")
                 return
 
+        caption = CHARGE_MODE_CAPTIONS.get(mode, mode.label)
+        if mode.needs_thresholds and start is not None:
+            caption = f"Custom {start}–{stop} %"
+        buttons = [self._charge_button(mode)]
+        if source is not None and source is not buttons[0]:
+            buttons.append(source)
+        # Feedback before the write is even queued.
+        self._begin_click(f"Applying {caption}…", *buttons)
+
         def work():
             return self.service.set_charge(mode, start=start, stop=stop)
 
         def done(result, error) -> None:
-            if error is not None:
-                self._report_error(error)
-                # Revert: the clicked mode was never stored, so it must not keep
-                # the accent fill. Ask/restore the state the firmware really has.
-                self._restore_charge_state()
-                return
-            if isinstance(result, ChargeConfig):
-                self._confirmed_charge = result
-                self._show_charge_config(result)
-            description = result.describe if isinstance(result, ChargeConfig) else mode.label
-            # set_charge only ever returns after a read-back matched (in-process
-            # or by the privileged child), so "stored and read back" is all that
-            # is known -- it is not proof that the firmware acted on it.
-            self._set_message(
-                f"Charge setting stored and read back: {description}.", severity="ok"
-            )
-            if self.tray is not None:
-                self.tray.notify(f"Charge: {description}")
-            self._refresh_async()
+            try:
+                if error is not None:
+                    self._report_error(error)
+                    # Revert: the clicked mode was never stored, so it must not
+                    # keep the accent fill. Ask/restore the state the firmware
+                    # really has.
+                    self._restore_charge_state()
+                    return
+                if isinstance(result, ChargeConfig):
+                    self._confirmed_charge = result
+                    self._show_charge_config(result)
+                description = (
+                    result.describe if isinstance(result, ChargeConfig) else mode.label
+                )
+                # set_charge only ever returns after a read-back matched
+                # (in-process or by the privileged child), so "stored and read
+                # back" is all that is known -- it is not proof that the firmware
+                # acted on it.
+                self._set_message(
+                    f"Charge setting stored and read back: {description}.",
+                    severity="ok",
+                )
+                if self.tray is not None:
+                    self.tray.notify(f"Charge: {description}")
+                self._refresh_async()
+            finally:
+                self._end_click(*buttons)
 
+        # A busy worker slot never drops this click: it queues behind the current
+        # write and the pending state above says so. Only a closing window can
+        # refuse to start it.
         started = self._run_async(work, done)
         if not started:
-            # The write never began (the worker slot was busy), so undo the click
-            # rather than leaving a mode selected that was never attempted.
-            # _run_async has already told the user why nothing happened.
+            # The write never began, so undo the pending look rather than leaving
+            # a control that looks busy forever.
+            self._end_click(*buttons)
             self._restore_charge_state()
 
     def _restore_charge_state(self) -> None:
@@ -2248,19 +2553,25 @@ class HelperWindow:
         returned. "Nothing saved to apply." is the service's own way of saying
         the click was a no-op, so it is echoed rather than hidden.
         """
+        button = getattr(self, "_footer_buttons", {}).get("Apply saved")
+        self._begin_click("Applying saved settings…", button)
 
         def work():
             return self.service.apply_saved()
 
         def done(result, error) -> None:
-            if error is not None:
-                self._report_error(error)
-                return
-            messages = result or ["Nothing saved to apply."]
-            self._set_message("  ".join(messages), severity="ok")
-            self._refresh_async()
+            try:
+                if error is not None:
+                    self._report_error(error)
+                    return
+                messages = result or ["Nothing saved to apply."]
+                self._set_message("  ".join(messages), severity="ok")
+                self._refresh_async()
+            finally:
+                self._end_click(button)
 
-        self._run_async(work, done)
+        if not self._run_async(work, done):
+            self._end_click(button)
 
     def _on_toggle_startup(self) -> None:
         """Persist "Start with Windows" (apply saved profile at login)."""
@@ -2347,77 +2658,101 @@ class HelperWindow:
         """
         from .. import updates
 
+        button = getattr(self, "_update_button", None)
+
         def done(result, error) -> None:
             try:
-                self._update_button.set_enabled(True)
-            except Exception:  # noqa: BLE001
-                pass
-            if error is not None:
-                # "Could not check" is not "up to date"; say which it is.
+                try:
+                    self._update_button.set_enabled(True)
+                except Exception:  # noqa: BLE001
+                    pass
+                if error is not None:
+                    # "Could not check" is not "up to date"; say which it is.
+                    self._set_message(
+                        f"Could not check for updates: {error}", severity="warn"
+                    )
+                    return
+                if result is None:
+                    self._set_message(
+                        f"XPS Helper {C.APP_VERSION} is the latest release.",
+                        severity="ok",
+                    )
+                    return
                 self._set_message(
-                    f"Could not check for updates: {error}", severity="warn"
+                    f"Version {result.version} is available. Opening the release page...",
+                    severity="ok",
                 )
-                return
-            if result is None:
-                self._set_message(
-                    f"XPS Helper {C.APP_VERSION} is the latest release.", severity="ok"
-                )
-                return
-            self._set_message(
-                f"Version {result.version} is available. Opening the release page...",
-                severity="ok",
-            )
-            try:
-                import webbrowser
+                try:
+                    import webbrowser
 
-                webbrowser.open(result.url)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("could not open the release page: %s", exc)
-                self._set_message(
-                    f"Version {result.version} is available: {result.url}",
-                    severity="info",
-                )
+                    webbrowser.open(result.url)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("could not open the release page: %s", exc)
+                    self._set_message(
+                        f"Version {result.version} is available: {result.url}",
+                        severity="info",
+                    )
+            finally:
+                self._end_click(button)
 
+        # Feedback first, then the disable: both happen before the network call.
+        # The button's own dimmed/disabled look is the pending feedback here, so
+        # no pending tint is needed (disabling would clear it anyway).
+        self._begin_click("Checking for updates...", queueable=False)
         try:
             self._update_button.set_enabled(False)
         except Exception:  # noqa: BLE001
             pass
-        self._set_message("Checking for updates...", severity="info")
         self._run_read(updates.check, done)
 
     def _show_doctor(self) -> None:
-        """Run the full doctor report off the UI thread and show it."""
+        """Run the full doctor report off the UI thread and show it.
+
+        A report is a read: it does not take the write slot, so a slow doctor
+        run (it probes several backends) cannot make a mode or charge click wait
+        behind it. The button still shows its pending state immediately.
+        """
         from ..doctor import run_doctor
+
+        button = getattr(self, "_extra_buttons", {}).get("Doctor")
+        self._begin_click("Running the doctor report…", button, queueable=False)
 
         def work():
             return run_doctor(self.service).render()
 
         def done(result, error) -> None:
-            if error is not None:
-                self._report_error(error)
-                return
-            self._show_text_window("Doctor report", result or "")
+            try:
+                if error is not None:
+                    self._report_error(error)
+                    return
+                self._show_text_window("Doctor report", result or "")
+            finally:
+                self._end_click(button)
 
-        self._run_async(work, done)
+        self._run_read(work, done)
 
     def _show_diagnosis(self) -> None:
         """Explain exactly which Dell BIOS interface this machine exposes."""
         from ..backends.wmi_diagnose import render as render_diagnosis
         from ..backends.wmi_diagnose import run_diagnosis
 
-        self._set_message("Querying WMI interfaces...", severity="info")
+        button = getattr(self, "_extra_buttons", {}).get("Diagnose WMI")
+        self._begin_click("Querying WMI interfaces...", button, queueable=False)
 
         def work():
             return render_diagnosis(run_diagnosis())
 
         def done(result, error) -> None:
-            if error is not None:
-                self._report_error(error)
-                return
-            self._set_message("WMI diagnosis complete.", severity="ok")
-            self._show_text_window("WMI diagnosis", result or "")
+            try:
+                if error is not None:
+                    self._report_error(error)
+                    return
+                self._set_message("WMI diagnosis complete.", severity="ok")
+                self._show_text_window("WMI diagnosis", result or "")
+            finally:
+                self._end_click(button)
 
-        self._run_async(work, done)
+        self._run_read(work, done)
 
     # -- window lifecycle -------------------------------------------------
     def _show_window(self) -> None:
@@ -2456,6 +2791,11 @@ class HelperWindow:
         self._closing = True
         if self.tray is not None:
             self.tray.stop()
+        # Queued user actions can no longer run; drop them with the window.
+        try:
+            self._pending_writes.clear()
+        except Exception:  # noqa: BLE001
+            pass
         # Cancel the pending refresh first: a queued callback that fires after the
         # widgets are destroyed prints a traceback from inside Tk.
         handle = getattr(self, "_refresh_handle", None)

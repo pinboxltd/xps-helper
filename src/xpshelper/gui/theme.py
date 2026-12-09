@@ -153,6 +153,9 @@ def profile_accent(token) -> str:
 #: Corner radius for rounded controls (``RComboBox.RoundedRect`` uses a similar
 #: idea; tkinter has no native radius so widgets approximate it).
 RADIUS = 6
+#: Corner radius of a control in the compact 600 x 400 window: G-Helper's 5 px
+#: ``RButton`` radius scaled down with the rest of the layout.
+BUTTON_RADIUS_COMPACT = 3
 #: Horizontal padding inside a button.
 BUTTON_PADX = 14
 #: Vertical padding inside a button.
@@ -201,6 +204,28 @@ FONT_FAMILY = "Segoe UI"
 FONT_PX = 12
 #: Small font for version/footer buttons: Segoe UI 7.125 pt is ~9.5 px.
 FONT_SMALL_PX = 10
+
+# ---------------------------------------------------------------------------
+# Compact-window typography and icon sizes
+#
+# The 600 x 400 window shows the same controls at a little over half the linear
+# size, so the typography scales with it rather than staying at the roomy
+# 849 x 574 sizes. Sizes are in px at 96 DPI (tk's negative font size), which is
+# what :func:`xpshelper.gui.widgets._font` consumes.
+# ---------------------------------------------------------------------------
+
+#: Section header / title text: Segoe UI 8 pt.
+TITLE_FONT_PT = 8
+#: Button captions: Segoe UI 7 pt (~9 px at 96 DPI).
+CAPTION_FONT_PX = 9
+#: Small text (the footer message strip, compact action buttons): 6.5 pt (~9 px).
+SMALL_FONT_PX = 9
+#: Glyph inside a compact section header.
+HEADER_ICON_PX = 20
+#: Glyph above a compact mode button's caption (the spec's ~20 px icon).
+MODE_ICON_PX = 20
+#: Glyph beside a compact action button's caption.
+ACTION_ICON_PX = 12
 
 
 # ---------------------------------------------------------------------------

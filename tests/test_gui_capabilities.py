@@ -22,6 +22,7 @@ import pytest
 
 from xpshelper import constants as C
 from xpshelper.errors import ValidationError
+from xpshelper.gui import app as gui_app
 from xpshelper.gui.app import (
     THERMAL_MODE_ORDER,
     THERMAL_MODE_REFRESH_POLLS,
@@ -49,6 +50,9 @@ class FakeWidget:
     def __init__(self, **options) -> None:
         self.options = dict(options)
         self.configure_calls = 0
+        #: Set by ``set_pending``; the window must paint this before any work.
+        self.pending = False
+        self.pending_calls: list[bool] = []
 
     def configure(self, **options) -> None:
         self.configure_calls += 1
@@ -60,6 +64,11 @@ class FakeWidget:
     def set_text(self, text: str) -> None:
         """The themed Hint widget's API, replacing ``configure(text=...)``."""
         self.configure(text=text)
+
+    def set_pending(self, value: bool) -> None:
+        """Stand-in for ``ModeButton.set_pending`` / ``ActionButton.set_pending``."""
+        self.pending = bool(value)
+        self.pending_calls.append(bool(value))
 
     def set_palette(self, _palette) -> None:  # pragma: no cover - theming only
         pass
@@ -173,6 +182,20 @@ def _states(buttons) -> dict:
 
 def _selected(buttons) -> set:
     return {key for key, button in buttons.items() if button.selected}
+
+
+def _bind_click_feedback(window):
+    """Give a stand-in the window's real instant-feedback plumbing.
+
+    The click handlers paint pending state and a message through these methods
+    before starting any work; a stand-in that omits them would not exercise the
+    behaviour these tests are about.
+    """
+    window._busy = getattr(window, "_busy", False)
+    window._pending_writes = getattr(window, "_pending_writes", [])
+    for name in ("_begin_click", "_end_click", "_set_button_pending"):
+        setattr(window, name, getattr(HelperWindow, name).__get__(window))
+    return window
 
 
 # ---------------------------------------------------------------------------
@@ -584,8 +607,10 @@ def _charge_window() -> tuple[SimpleNamespace, dict]:
         "_on_charge_full",
         "_start_button_text",
         "_update_start_button_text",
+        "_charge_button",
     ):
         setattr(window, name, getattr(HelperWindow, name).__get__(window))
+    _bind_click_feedback(window)
     return window, calls
 
 
@@ -855,8 +880,10 @@ def _thermal_click_window() -> tuple[SimpleNamespace, dict]:
         "_apply_thermal_result",
         "_select_and_apply_thermal",
         "_on_thermal_mode_selected",
+        "_thermal_button",
     ):
         setattr(window, name, getattr(HelperWindow, name).__get__(window))
+    _bind_click_feedback(window)
     return window, calls
 
 
@@ -907,6 +934,7 @@ def test_a_thermal_write_that_never_starts_does_not_look_pending():
 
     window._select_and_apply_thermal("Ultra")
 
+    assert window._thermal_buttons["Ultra"].pending is False
     assert "was not changed" in window._thermal_hint.text
     assert _selected(window._thermal_buttons) == {"Balanced"}
     assert calls["refreshes"] == 1
@@ -1189,6 +1217,7 @@ def test_check_updates_uses_the_widget_api_and_reports_a_failure(monkeypatch):
     captured: dict = {}
     window._run_read = lambda work, done: captured.update(work=work, done=done)
     window._on_check_updates = HelperWindow._on_check_updates.__get__(window)
+    _bind_click_feedback(window)
 
     window._on_check_updates()
 
@@ -1353,6 +1382,7 @@ def _apply_saved_window() -> tuple[SimpleNamespace, dict, dict]:
     captured: dict = {}
     window._run_async = lambda work, done: captured.update(work=work, done=done)
     window._on_apply_saved = HelperWindow._on_apply_saved.__get__(window)
+    _bind_click_feedback(window)
     return window, calls, captured
 
 
@@ -1484,12 +1514,14 @@ def test_doctor_report_runs_off_thread_and_opens_the_scrolling_popup(monkeypatch
     shown: dict = {}
     window = SimpleNamespace(
         service=object(),
+        _set_message=lambda text, severity="info": None,
         _show_text_window=lambda title, text: shown.update(title=title, text=text),
         _report_error=lambda error: None,
     )
     captured: dict = {}
-    window._run_async = lambda work, done: captured.update(work=work, done=done)
+    window._run_read = lambda work, done: captured.update(work=work, done=done)
     window._show_doctor = HelperWindow._show_doctor.__get__(window)
+    _bind_click_feedback(window)
 
     window._show_doctor()
     captured["done"](captured["work"](), None)
@@ -1510,8 +1542,9 @@ def test_wmi_diagnosis_opens_the_same_scrolling_popup(monkeypatch):
         _set_message=lambda text, severity="info": messages.append((severity, text)),
     )
     captured: dict = {}
-    window._run_async = lambda work, done: captured.update(work=work, done=done)
+    window._run_read = lambda work, done: captured.update(work=work, done=done)
     window._show_diagnosis = HelperWindow._show_diagnosis.__get__(window)
+    _bind_click_feedback(window)
 
     window._show_diagnosis()
     assert messages[-1] == ("info", "Querying WMI interfaces...")
@@ -1606,7 +1639,7 @@ def test_the_extra_form_opens_once_and_reopening_focuses_the_same_window(monkeyp
     extra = window._extra_window
     assert window.tk.toplevels == [extra]
     assert built == [extra]
-    assert extra.geometry_calls == ["849x520+1061+510"]
+    assert extra.geometry_calls == ["600x420+1310+610"]
     assert extra.resizable_calls == [(False, False)]
     assert extra.deiconify_calls == 1
 
@@ -1632,4 +1665,391 @@ def test_closing_the_extra_form_hides_it_and_reopening_reuses_it(monkeypatch):
     assert window.tk.toplevels == [extra]
     assert built == [extra]
     assert extra.deiconify_calls == 2
+
+
+# ---------------------------------------------------------------------------
+# Instant click feedback and poll/write arbitration
+#
+# The user's second complaint was "such a huge lag between clicking something
+# and it actually doing anything". The fixes are: paint the click before any
+# work starts, never refuse a click because a poll is running, and never poll at
+# the same time as a write.
+# ---------------------------------------------------------------------------
+def test_a_thermal_click_is_pending_and_says_applying_before_any_work():
+    window, calls = _thermal_click_window()
+
+    window._select_and_apply_thermal("Quiet")
+
+    button = window._thermal_buttons["Quiet"]
+    assert button.pending is True
+    assert button.pending_calls[-1] is True
+    assert calls["messages"][0] == ("info", "Applying Quiet…")
+    # The write has been handed to the worker but has not completed; the click
+    # is already visible and the accent fill is still the firmware's state.
+    assert _selected(window._thermal_buttons) == set()
+
+    _work, done = calls["async"][-1]
+    done(_thermal_tables(mask=0x0F, current=4), None)
+    assert button.pending is False
+
+
+def test_a_failed_thermal_click_still_clears_the_pending_state():
+    window, calls = _thermal_click_window()
+    window._apply_thermal_result(_thermal_tables(current=1))
+
+    window._select_and_apply_thermal("Ultra")
+    assert window._thermal_buttons["Ultra"].pending is True
+
+    _work, done = calls["async"][-1]
+    done(None, RuntimeError("the thermal mode did not change"))
+
+    assert window._thermal_buttons["Ultra"].pending is False
+    assert "was not changed" in window._thermal_hint.text
+    assert _selected(window._thermal_buttons) == {"Balanced"}
+
+
+def test_a_charge_click_is_pending_immediately_and_cleared_on_success():
+    window, calls = _charge_window()
+    window._show_charge_config(window._confirmed_charge)
+
+    window._select_charge_mode("Express")
+
+    button = window._charge_buttons[ChargeMode.EXPRESS]
+    assert button.pending is True
+    assert calls["messages"][0] == ("info", "Applying Express…")
+
+    _work, done = calls["async"][-1]
+    done(_work(), None)
+
+    assert button.pending is False
+    assert _selected(window._charge_buttons) == {ChargeMode.EXPRESS}
+
+
+def test_a_click_during_a_write_says_queued_and_stays_pending():
+    window, calls = _charge_window()
+    window._busy = True  # another write owns the slot
+    window._pending_writes = []
+
+    window._select_charge_mode("Express")
+
+    assert window._charge_buttons[ChargeMode.EXPRESS].pending is True
+    assert calls["messages"][0] == ("info", "Queued: Applying Express…")
+
+
+def test_the_100_percent_button_pends_itself_and_the_standard_tile():
+    window, _calls = _charge_window()
+
+    window._on_charge_full()
+
+    assert window._battery_full_button.pending is True
+    assert window._charge_buttons[ChargeMode.STANDARD].pending is True
+
+
+def _arbitration_window():
+    """A HelperWindow skeleton whose queue mechanics can be tested directly."""
+    window = HelperWindow.__new__(HelperWindow)
+    window._closing = False
+    window._busy = False
+    window._pending_writes = []
+    window._poll_deferred = False
+    window._refresh_handle = None
+    window._pause_calls: list = []
+    window._pause_polls = lambda: window._pause_calls.append("pause")
+    window._resume_polls = HelperWindow._resume_polls.__get__(window)
+    window._pump_write_queue = HelperWindow._pump_write_queue.__get__(window)
+    window._finish = HelperWindow._finish.__get__(window)
+    window._schedule_refresh = lambda: window._pause_calls.append("schedule")
+    started: list = []
+
+    def fake_start(work, on_done, abandoned, *, owned: bool) -> None:
+        started.append((work, on_done, owned))
+
+    window._start_worker = fake_start
+    return window, started
+
+
+def test_a_user_action_owns_the_slot_and_pauses_the_poll():
+    window, started = _arbitration_window()
+
+    assert window._run_async(lambda: "x", lambda _r, _e: None) is True
+
+    assert window._busy is True
+    assert [entry[2] for entry in started] == [True]
+    assert window._pause_calls == ["pause"]
+
+
+def test_a_click_is_started_even_while_a_read_only_poll_is_in_flight():
+    """A poll no longer owns the slot, so a click must never wait for it."""
+    window, started = _arbitration_window()
+
+    assert (
+        window._run_async(lambda: None, lambda _r, _e: None, background_poll=True)
+        is True
+    )
+    assert window._busy is False, "a poll must not take the write slot"
+
+    assert window._run_async(lambda: None, lambda _r, _e: None) is True
+    assert window._busy is True
+    assert [entry[2] for entry in started] == [False, True]
+
+
+def test_a_click_while_a_write_is_in_flight_is_queued_not_refused():
+    window, started = _arbitration_window()
+    window._run_async(lambda: "first", lambda _r, _e: None)
+
+    assert window._run_async(lambda: "second", lambda _r, _e: None) is True
+
+    assert len(started) == 1, "the second click must wait, not start"
+    assert len(window._pending_writes) == 1
+    assert window._busy is True
+
+
+def test_a_background_poll_yields_to_an_in_flight_write():
+    window, started = _arbitration_window()
+    window._busy = True
+    abandoned: list[int] = []
+
+    started_ok = window._run_async(
+        lambda: None,
+        lambda _r, _e: None,
+        background_poll=True,
+        on_abandoned=lambda: abandoned.append(1),
+    )
+
+    assert started_ok is False
+    assert started == []
+    assert abandoned == [1]
+
+
+def test_finishing_a_write_runs_the_queued_click_next():
+    window, started = _arbitration_window()
+    first_done: list = []
+    window._run_async(lambda: "first", lambda r, e: first_done.append((r, e)))
+    window._run_async(lambda: "second", lambda _r, _e: None)
+
+    window._finish(lambda r, e: first_done.append((r, e)), "first", None)
+
+    assert first_done == [("first", None)]
+    assert len(started) == 2, "the queued click starts as soon as the slot frees"
+    assert started[1][2] is True
+    assert window._busy is True
+
+
+def test_a_user_action_is_refused_only_when_the_window_is_closing():
+    window, started = _arbitration_window()
+    window._closing = True
+
+    assert window._run_async(lambda: None, lambda _r, _e: None) is False
+    assert started == []
+
+
+# -- poll cadence -----------------------------------------------------------
+def _scheduler_window(refresh_seconds: int):
+    window = HelperWindow.__new__(HelperWindow)
+    window._closing = False
+    window._busy = False
+    window._pending_writes = []
+    window._poll_deferred = False
+    window._refresh_handle = None
+    window.service = SimpleNamespace(
+        settings=SimpleNamespace(refresh_seconds=refresh_seconds)
+    )
+    calls: list = []
+
+    class _Root:
+        def after(self, delay_ms, callback):
+            calls.append(delay_ms)
+            return f"after-{len(calls)}"
+
+        def after_cancel(self, handle):
+            calls.append(("cancel", handle))
+
+    window.root = _Root()
+    window._schedule_refresh = HelperWindow._schedule_refresh.__get__(window)
+    window._resume_polls = HelperWindow._resume_polls.__get__(window)
+    return window, calls
+
+
+def test_the_gui_polls_every_twelve_seconds_even_on_the_service_default():
+    """The service setting defaults to 5 s; the GUI's own floor is 12 s."""
+    assert gui_app.GUI_POLL_MIN_SECONDS == 12
+    assert THERMAL_MODE_REFRESH_POLLS * gui_app.GUI_POLL_MIN_SECONDS == 60
+
+    window, calls = _scheduler_window(5)
+    window._schedule_refresh()
+    assert calls == [12_000]
+
+    # A deliberately slower user setting is still honoured.
+    slow, slow_calls = _scheduler_window(30)
+    slow._schedule_refresh()
+    assert slow_calls == [30_000]
+
+
+def test_the_poll_is_deferred_while_a_write_is_in_flight():
+    window, calls = _scheduler_window(5)
+    window._busy = True
+
+    window._schedule_refresh()
+
+    assert calls == [], "no poll tick may be scheduled during a write"
+    assert window._poll_deferred is True
+
+
+def test_a_status_result_that_lands_during_a_write_does_not_repaint_the_window():
+    window = HelperWindow.__new__(HelperWindow)
+    window._closing = False
+    window._busy = True  # a write started while this poll was in flight
+    window._pending_writes = []
+    window._refresh_in_flight = False
+    window._refresh_handle = None
+    window.service = SimpleNamespace(
+        cached_capabilities=lambda: object(),
+        status=lambda **_kwargs: None,
+        settings=SimpleNamespace(refresh_seconds=5),
+    )
+    applied: list = []
+    window._apply_status = lambda status: applied.append(status)
+    window._schedule_refresh = lambda: None
+    window._set_message = lambda *_a, **_k: None
+    captured: dict = {}
+    window._run_async = lambda work, on_done, **kw: captured.update(on_done=on_done) or True
+    window._refresh_async = HelperWindow._refresh_async.__get__(window)
+
+    window._refresh_async()
+    captured["on_done"](SystemStatus(), None)
+
+    assert applied == []
+    assert window._refresh_in_flight is False
+
+
+def test_a_thermal_read_does_not_compete_with_a_write():
+    window = SimpleNamespace(
+        _closing=False,
+        _busy=True,
+        _thermal_read_in_flight=False,
+        _thermal_read_done=True,
+    )
+    reads: list[int] = []
+    window._run_read = lambda work, done: reads.append(1)
+    window._refresh_thermal = HelperWindow._refresh_thermal.__get__(window)
+
+    window._refresh_thermal()
+
+    assert reads == []
+    assert window._thermal_read_done is False, "the read must be retried later"
+
+
+# -- the one-time capability probe is off the poll path ---------------------
+def _probe_window():
+    window = HelperWindow.__new__(HelperWindow)
+    window._closing = False
+    window._capabilities_probed = False
+    window._capabilities_probe_in_flight = False
+    window.service = SimpleNamespace(capabilities=lambda refresh=False: object())
+    registered: list = []
+    window._run_read = lambda work, done: registered.append((work, done))
+    applied: list = []
+    refreshed: list[int] = []
+    messages: list[tuple[str, str]] = []
+    window._apply_capabilities = lambda caps: applied.append(caps)
+    window._maybe_offer_elevation = lambda caps: None
+    window._refresh_async = lambda: refreshed.append(1)
+    window._set_message = lambda text, severity="info": messages.append((severity, text))
+    window._probe_capabilities_async = HelperWindow._probe_capabilities_async.__get__(
+        window
+    )
+    return window, registered, applied, refreshed, messages
+
+
+def test_the_capability_probe_runs_once_on_a_read_worker():
+    """The cold BIOS enumeration must not sit inside the status poll."""
+    window, registered, applied, refreshed, _messages = _probe_window()
+
+    window._probe_capabilities_async()
+    window._probe_capabilities_async()  # a second call must not stack
+
+    assert len(registered) == 1, "one probe per session, not one per poll"
+    work, done = registered[0]
+    caps = work()
+    done(caps, None)
+
+    assert window._capabilities_probed is True
+    assert window._capabilities_probe_in_flight is False
+    assert applied == [caps]
+    assert refreshed == [1], "the first plain status poll starts after the probe"
+
+
+def test_a_failed_capability_probe_is_reported_and_the_window_still_polls():
+    window, registered, _applied, refreshed, messages = _probe_window()
+
+    window._probe_capabilities_async()
+    _work, done = registered[0]
+    done(None, RuntimeError("the firmware refused the probe"))
+
+    assert window._capabilities_probe_in_flight is False
+    assert window._capabilities_probed is False
+    assert messages == [
+        ("warn", "Could not read hardware capabilities: the firmware refused the probe")
+    ]
+    assert refreshed == [1], "status values are still worth showing"
+
+
+def test_a_probed_session_does_not_probe_again():
+    window, registered, _applied, refreshed, _messages = _probe_window()
+    window._capabilities_probed = True
+
+    window._probe_capabilities_async()
+
+    assert registered == []
+    assert refreshed == []
+
+
+def test_the_status_poll_never_asks_the_service_to_probe_capabilities():
+    """The poll is cache-only: a cold probe there would freeze the first tick."""
+    window = HelperWindow.__new__(HelperWindow)
+    window._closing = False
+    window._refresh_in_flight = False
+    window._busy = False
+    window._pending_writes = []
+    window._refresh_handle = None
+    calls: list = []
+    window.service = SimpleNamespace(
+        status=lambda **kwargs: calls.append(kwargs) or SystemStatus(),
+        cached_capabilities=lambda: object(),
+        settings=SimpleNamespace(refresh_seconds=5),
+    )
+    applied: list = []
+    window._apply_status = lambda status: applied.append(status)
+    window._schedule_refresh = lambda: None
+    window._set_message = lambda *_a, **_k: None
+    captured: dict = {}
+    window._run_async = (
+        lambda work, on_done, **kw: captured.update(work=work, on_done=on_done) or True
+    )
+    window._refresh_async = HelperWindow._refresh_async.__get__(window)
+
+    window._refresh_async()
+    result = captured["work"]()
+    captured["on_done"](result, None)
+
+    assert calls == [{}], "plain status(); no refresh_caps=True on the poll path"
+    assert len(applied) == 1
+
+
+def test_a_thermal_read_waits_for_the_cold_capability_probe():
+    window = SimpleNamespace(
+        _closing=False,
+        _busy=False,
+        _capabilities_probe_in_flight=True,
+        _thermal_read_in_flight=False,
+        _thermal_read_done=True,
+    )
+    reads: list[int] = []
+    window._run_read = lambda work, done: reads.append(1)
+    window._refresh_thermal = HelperWindow._refresh_thermal.__get__(window)
+
+    window._refresh_thermal()
+
+    assert reads == []
+    assert window._thermal_read_done is False
 

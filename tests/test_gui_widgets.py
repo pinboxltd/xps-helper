@@ -360,21 +360,27 @@ def test_mode_button_signature_matches_the_contract():
     params = _parameters(widgets.ModeButton.__init__)
     assert list(params) == [
         "self", "master", "palette", "title", "accent", "command",
-        "width", "height", "icon", "state",
+        "width", "height", "icon", "state", "font_px", "icon_px", "radius",
     ]
     _assert_keyword_only(params, list(params)[2:])
+    # The defaults stay G-Helper's roomy design-time control; the compact window
+    # passes 135 x 84 (plus font/icon/radius) explicitly instead.
     assert params["width"].default == 188
     assert params["height"].default == 120
     assert params["icon"].default == "dot"
     assert params["state"].default == "normal"
     assert params["command"].default is inspect.Parameter.empty
+    assert params["font_px"].default == theme.FONT_PX
+    assert params["icon_px"].default is None
+    assert params["radius"].default == theme.BUTTON_RADIUS
 
 
 def test_action_button_signature_matches_the_contract():
     params = _parameters(widgets.ActionButton.__init__)
     assert list(params) == [
         "self", "master", "palette", "text", "command", "width", "height",
-        "accent", "secondary", "icon", "activated", "font_px",
+        "accent", "secondary", "icon", "activated", "font_px", "icon_px",
+        "radius",
     ]
     _assert_keyword_only(params, list(params)[2:])
     assert params["width"].default == 163
@@ -384,6 +390,8 @@ def test_action_button_signature_matches_the_contract():
     assert params["icon"].default is None
     assert params["activated"].default is False
     assert params["font_px"].default == 12
+    assert params["icon_px"].default is None
+    assert params["radius"].default == theme.BUTTON_RADIUS
 
 
 def test_slider_signature_matches_the_contract():
@@ -403,13 +411,15 @@ def test_panel_header_signature_matches_the_contract():
     params = _parameters(widgets.PanelHeader.__init__)
     assert list(params) == [
         "self", "master", "palette", "title", "width", "height", "variant",
-        "icon",
+        "icon", "icon_px", "font_pt",
     ]
     _assert_keyword_only(params, list(params)[2:])
     assert params["width"].default == 787
     assert params["height"].default == 40
     assert params["variant"].default == "standard"
     assert params["icon"].default == "dot"
+    assert params["icon_px"].default == 32
+    assert params["font_pt"].default == 9
 
 
 @pytest.mark.parametrize(
@@ -417,8 +427,10 @@ def test_panel_header_signature_matches_the_contract():
     [
         (widgets.ModeButton, "set_selected"),
         (widgets.ModeButton, "set_enabled"),
+        (widgets.ModeButton, "set_pending"),
         (widgets.ActionButton, "set_activated"),
         (widgets.ActionButton, "set_enabled"),
+        (widgets.ActionButton, "set_pending"),
         (widgets.Slider, "get"),
         (widgets.Slider, "set"),
         (widgets.Slider, "set_enabled"),
@@ -448,11 +460,22 @@ def test_widgets_are_the_expected_tk_subclasses():
 
 def test_theme_state_constants_match_the_spec():
     assert theme.BUTTON_RADIUS == 5
+    assert theme.BUTTON_RADIUS_COMPACT == 3
     assert theme.HOVER_SHIFT == 0.04
     assert theme.PRESS_SHIFT == 0.08
     assert theme.ACTIVE_BORDER_LIGHTEN == 0.15
     assert theme.ACTIVE_TINT_ALPHA == 32
     assert theme.ACTIVE_TINT_SPAN == 0.20
+
+
+def test_compact_typography_constants_are_the_scaled_sizes():
+    """The 600 x 400 form scales the type down with the controls."""
+    assert theme.TITLE_FONT_PT == 8
+    assert theme.CAPTION_FONT_PX == 9      # 7 pt at 96 DPI
+    assert theme.SMALL_FONT_PX == 9        # 6.5 pt at 96 DPI
+    assert theme.HEADER_ICON_PX == 20
+    assert theme.MODE_ICON_PX == 20
+    assert theme.ACTION_ICON_PX == 12
 
 
 def test_widget_module_has_no_import_time_tk_root():
@@ -793,3 +816,156 @@ def test_panel_header_set_value_updates_the_right_label(tk_root):
     assert header._value_label.cget("text") == "Custom 50-90 %"
     header.set_value("")
     assert header.value == ""
+
+
+# ---------------------------------------------------------------------------
+# The compact 600 x 400 control sizes
+# ---------------------------------------------------------------------------
+def test_compact_mode_button_is_135x84_with_a_20px_icon(tk_root):
+    button = widgets.ModeButton(
+        tk_root,
+        palette=theme.DARK,
+        title="Balanced",
+        accent=theme.ACCENT_STANDARD,
+        command=lambda: None,
+        width=135,
+        height=84,
+        icon_px=theme.MODE_ICON_PX,
+        font_px=theme.CAPTION_FONT_PX,
+        radius=theme.BUTTON_RADIUS_COMPACT,
+    )
+    assert int(button.cget("width")) == 135
+    assert int(button.cget("height")) == 84
+
+    captions = _items(button, "text")
+    assert len(captions) == 1
+    caption_box = button.bbox(captions[0])
+    assert caption_box[1] > 40, "the caption sits under the 20 px icon"
+    assert caption_box[3] <= 84
+
+    arcs = _items(button, "arc")
+    assert arcs, "a gauge glyph is drawn"
+    icon_box = button.bbox(arcs[0])
+    assert 12 <= icon_box[2] - icon_box[0] <= 26
+    assert icon_box[3] < caption_box[1], "the icon is above the caption"
+
+    # The compact radius is the scaled-down 3 px, not the 5 px roomy one.
+    top_left = button.find_all()[0]
+    points = button.coords(top_left)
+    assert abs(points[0] - 4) < 1.5  # x1 + radius
+
+
+def test_mode_button_pending_look_is_visible_and_clears(tk_root):
+    calls: list[int] = []
+    button = widgets.ModeButton(
+        tk_root,
+        palette=theme.DARK,
+        title="Quiet",
+        accent=theme.ACCENT_ECO,
+        command=lambda: calls.append(1),
+        width=135,
+        height=84,
+        icon_px=theme.MODE_ICON_PX,
+        font_px=theme.CAPTION_FONT_PX,
+        radius=theme.BUTTON_RADIUS_COMPACT,
+    )
+    resting_border = theme.DARK.border_main
+    assert resting_border in _outlines(button)
+    assert button.pending is False
+
+    button.set_pending(True)
+
+    assert button.pending is True
+    assert button.cget("cursor") == "watch"
+    expected_border = widgets._blend(resting_border, theme.ACCENT_ECO, 0.6)
+    assert expected_border in _outlines(button), "pending changes the border at once"
+    # The glyph is drawn in the accent while pending, so the change is obvious.
+    assert theme.ACCENT_ECO in [
+        button.itemcget(item, "outline")
+        for item in _items(button, "arc")
+    ]
+    # It must not masquerade as a firmware-confirmed selection.
+    assert button.selected is False
+
+    button.set_pending(False)
+    assert button.pending is False
+    assert button.cget("cursor") == "hand2"
+    assert resting_border in _outlines(button)
+    assert calls == []  # set_pending is not a click
+
+
+def test_disabling_a_button_clears_its_pending_state(tk_root):
+    button = widgets.ActionButton(
+        tk_root,
+        palette=theme.DARK,
+        text="Apply saved",
+        command=lambda: None,
+        width=136,
+        height=30,
+        font_px=theme.CAPTION_FONT_PX,
+        radius=theme.BUTTON_RADIUS_COMPACT,
+    )
+    button.set_pending(True)
+    assert button.pending is True
+    button.set_enabled(False)
+    assert button.pending is False
+    assert button.cget("cursor") == "arrow"
+
+
+def test_compact_action_button_pending_tints_fill_and_border(tk_root):
+    button = widgets.ActionButton(
+        tk_root,
+        palette=theme.DARK,
+        text="Apply saved",
+        command=lambda: None,
+        width=136,
+        height=30,
+        icon="refresh",
+        font_px=theme.CAPTION_FONT_PX,
+        icon_px=theme.ACTION_ICON_PX,
+        radius=theme.BUTTON_RADIUS_COMPACT,
+    )
+    assert int(button.cget("width")) == 136
+    assert int(button.cget("height")) == 30
+
+    resting = _polygon_fills(button)[0]
+    assert resting == theme.DARK.button_main
+
+    button.set_pending(True)
+    pending_fill = _polygon_fills(button)[0]
+    assert pending_fill == widgets._blend(
+        theme.DARK.button_main, theme.ACCENT_STANDARD, 0.12
+    )
+    assert widgets._blend(
+        theme.DARK.border_main, theme.ACCENT_STANDARD, 0.6
+    ) in _outlines(button)
+    assert button.cget("cursor") == "watch"
+
+    button.set_pending(False)
+    assert _polygon_fills(button)[0] == resting
+
+
+def test_compact_panel_header_scales_its_offsets(tk_root):
+    header = widgets.PanelHeader(
+        tk_root,
+        palette=theme.DARK,
+        title="Performance Mode",
+        width=560,
+        height=28,
+        icon="gauge",
+        icon_px=theme.HEADER_ICON_PX,
+        font_pt=theme.TITLE_FONT_PT,
+    )
+    assert int(header.cget("width")) == 560
+    assert int(header.cget("height")) == 28
+    assert (header.icon_x, header.icon_y) == (6, 4)
+    assert header.title_x == 34
+    # The value block is right-aligned inside the 560 px header.
+    assert header.value_x + header.value_width == 560 - 6
+    assert header._value_label.place_info()["x"] == str(header.value_x)
+    assert header._value_label.cget("anchor") == "e"
+    assert header._title_label.cget("anchor") == "w"
+    # The icon is the compact 20 px glyph, not the 32 px one.
+    assert int(header._icon_canvas.cget("width")) == theme.HEADER_ICON_PX
+    assert int(header._icon_canvas.cget("height")) == theme.HEADER_ICON_PX
+    assert _items(header._icon_canvas, "arc")

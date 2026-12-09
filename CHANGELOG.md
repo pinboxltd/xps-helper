@@ -36,6 +36,89 @@ refusing when a shell is attached, refusing when a process cannot be inspected, 
 case-insensitive name comparison, and that a source run never touches the console.
 # Changelog
 
+## v0.9.3
+
+Three complaints, three root causes, all measured rather than guessed.
+
+### "Still so huge, and the buttons are huge"
+
+The display is 3840 x 2400 at 225 % scaling, so the desktop is 1707 x 1067
+logical. The previous 849 x 574 window was 1910 x 1292 physical pixels — half the
+screen width — and its 188 x 120 mode cards were enormous at that scaling.
+
+The window is now **600 x 400** (1350 x 900 physical, 35 % x 37.5 % of the
+desktop), with the same G-Helper design language at a smaller scale:
+
+| Panel | Height | Contents |
+|---|---|---|
+| Performance Mode | 140 | four **135 x 84** mode cards |
+| Charge Mode | 96 | five **104 x 40** buttons |
+| Battery Charge Limit | 76 | 380 x 22 slider, 100 % button, Custom start stepper |
+| Footer | 68 | four **136 x 30** buttons plus the message strip |
+
+Fonts scale with it (titles 8 pt, captions ~7 pt), and the placement rule still
+puts it above the tray: `600x400+1097+609` in work area 1707 x 1019.
+
+### "Such a huge lag between clicking and anything happening"
+
+`service.status()` took **23-27 seconds**, and the window polled it every 5 seconds,
+so the app was effectively always busy. Measured breakdown: 9.6 s telemetry
+PowerShell, 12.2 s privileged charge read, 13.7 s capability probe, 8.7 s thermal
+read.
+
+Now:
+
+- **Warm `status()` is ~1 ms**, with zero PowerShell spawns. The first call in a
+  process is still expensive (one-time capability probe + first charge read) but it
+  runs **off the UI thread** and no longer blocks anything.
+- Provider availability is probed once per process and absent providers are never
+  re-queried; static battery data is cached for the process lifetime; the volatile
+  percent/AC state comes from the kernel API instead of PowerShell.
+- The charge read is cached for 60 s and refreshes in the background, never queueing
+  ahead of a user write; DPTF temperatures are cached 60 s too.
+- **Every click shows feedback in the same frame**: the clicked control goes into a
+  pending state and the message strip says "Applying Quiet…" *before* any work
+  starts. Writes queue instead of being dropped, polls pause while a write is in
+  flight, and a poll can no longer take the write slot.
+- Poll interval is 12 s (was 5 s), and the thermal mode is re-read about once a
+  minute.
+
+What is still slow, and why: a firmware operation genuinely takes seconds — the
+Dell WMI interface costs ~3 s per call and a privileged round trip adds ~5 s on a
+source install. The measured in-process thermal read is 6-8 s, and a trivial
+helper round trip is 5.2 s. That is the machine, not the UI; the UI now shows you
+immediately that it is working on it.
+
+### "Do we need to have black blank screens come up?"
+
+Those were console windows allocated for child processes. Two causes:
+
+1. The scheduled helper task ran `python.exe` — a console program — so Windows
+   created a console before any Python code could act, on every privileged
+   operation. The task now registers the sibling **`pythonw.exe`** when present, so
+   no console is created at all. Verified: a request serviced by `pythonw -m
+   xpshelper.elevated_run` completes in 1.27 s with the output captured to the
+   request's files and no console window.
+2. The elevated child spawned the real command without the hidden-window flags,
+   allocating a second console per privileged command. Fixed, along with the same
+   bug in the cctk backend.
+
+Every `subprocess` spawn in `src/` now passes the hidden-window flags — 14 sites,
+enforced by a new AST test so a future spawn site cannot regress it.
+
+**One reinstall is required** to replace the already-registered task action with the
+windowless one: `xps-helper helper --install --force` (one UAC prompt). Without it
+the old registration keeps flashing a console for ~0.4 s per privileged operation.
+
+### Tests
+
+**888 passed**, 6 skipped. New coverage: the 600 x 400 geometry and every control
+rect, pending-state rendering and clearing, write queueing and poll arbitration,
+poll interval floor, cached providers/static battery/charge TTL and invalidation,
+the windowless interpreter selection with fallback, `elevated_run` under absent
+stdout/stderr, hidden-window flags on every spawn site, and the console-ownership
+guard.
+
 ## v0.9.2
 
 ### The window is now actually small, like G-Helper

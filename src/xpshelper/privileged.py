@@ -62,7 +62,7 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 from . import constants as C
-from .procutil import hidden_process_kwargs
+from .procutil import hidden_process_kwargs, windowless_interpreter
 
 log = logging.getLogger(__name__)
 
@@ -322,13 +322,21 @@ def _helper_lock(wait: float) -> Iterator[None]:
 def helper_command() -> list[str]:
     """The absolute command the Scheduled Task runs.
 
-    Frozen builds re-run the executable; a source checkout re-enters the package.
+    The interpreter is deliberately the **windowless** sibling (``pythonw.exe``)
+    when it exists. ``python.exe`` is a console program, so every launch of the
+    scheduled task made Windows allocate a console window: a black rectangle
+    flashing on screen for each privileged operation. ``pythonw.exe`` is the same
+    interpreter with no console subsystem, so no window is created at all --
+    nothing to hide after the fact. Frozen builds re-run their own executable
+    (there is no sibling interpreter); a source checkout re-enters the package.
     Either way the target is an absolute path with no user input in it, which is
     what makes it safe to store in a task definition.
+
+    A task registered by an older build keeps its old ``python.exe`` action until
+    it is reinstalled; :func:`xpshelper.elevated_run.main` still hides that
+    window, but only a reinstall removes the flash entirely.
     """
-    if getattr(sys, "frozen", False):
-        return [str(Path(sys.executable).resolve()), "-m", "xpshelper.elevated_run"]
-    return [str(Path(sys.executable).resolve()), "-m", "xpshelper.elevated_run"]
+    return [windowless_interpreter(), "-m", "xpshelper.elevated_run"]
 
 
 def self_invocation(args: Sequence[str]) -> list[str]:

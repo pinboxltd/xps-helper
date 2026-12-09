@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -452,3 +453,182 @@ def test_capabilities_reflect_missing_telemetry(tmp_store):
     assert not caps.battery_readable
     assert not caps.temperatures_readable
     assert not caps.fans_readable
+
+# ---------------------------------------------------------------------------
+# Performance caches: capabilities, the charge read, and their invalidation.
+#
+# A status poll must be cheap. The two documented exceptions are a TTL-bounded
+# charge read and an explicit capability re-probe; both are pinned here so a
+# future edit cannot quietly put a 12-14 s call back on the poll path.
+# ---------------------------------------------------------------------------
+def _wait_until(predicate, timeout: float = 5.0) -> None:
+    """Wait for a background thread to reach a state, or fail the test."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError("condition was not reached before the timeout")
+
+
+def _counting_capability_probe(monkeypatch):
+    """Wrap probe_capabilities so tests can count actual probes."""
+    from xpshelper import service as service_mod
+
+    real_probe = service_mod.probe_capabilities
+    calls: list[int] = []
+
+    def counting(control, telemetry):
+        calls.append(1)
+        return real_probe(control, telemetry)
+
+    monkeypatch.setattr(service_mod, "probe_capabilities", counting)
+    return calls
+
+
+def test_status_reuses_the_capability_report_after_the_first_call(monkeypatch, tmp_store):
+    """The poll path must never enumerate every BIOS attribute again."""
+    calls = _counting_capability_probe(monkeypatch)
+    service = XpsHelper(control=MockBackend(), telemetry=MockBackend(), store=tmp_store)
+
+    first = service.status()
+    assert len(calls) == 1, "the first status still needs a capability report"
+
+    caps = first.capabilities
+    for _ in range(3):
+        status = service.status()
+        assert status.capabilities is caps
+    assert len(calls) == 1, "cached capabilities were re-probed on a poll"
+
+
+def test_capabilities_are_only_reprobed_on_explicit_request(monkeypatch, tmp_store):
+    calls = _counting_capability_probe(monkeypatch)
+    service = XpsHelper(control=MockBackend(), telemetry=MockBackend(), store=tmp_store)
+
+    service.status()
+    assert len(calls) == 1
+
+    service.status(refresh_caps=True)  # the one explicit opt-in
+    assert len(calls) == 2
+
+    service.status()
+    assert len(calls) == 2
+
+
+def _blank_direct_charge_and_count_helper_reads(monkeypatch, service, value):
+    """Make the direct charge read blank and record helper charge reads.
+
+    ``value`` may be a callable so a test can change what the helper returns
+    between reads.
+    """
+    monkeypatch.setattr(service.control, "read_charge_config", lambda: None)
+    monkeypatch.setattr(service, "_should_use_helper", lambda: True)
+    reads: list[float | None] = []
+
+    def fake_read(*, lock_wait=None):
+        reads.append(lock_wait)
+        return value() if callable(value) else value
+
+    monkeypatch.setattr(service, "_read_charge_via_helper", fake_read)
+    return reads
+
+
+def test_charge_read_is_cached_within_the_ttl(monkeypatch, tmp_store):
+    service = XpsHelper(control=MockBackend(), telemetry=MockBackend(), store=tmp_store)
+    expected = ChargeConfig(mode=ChargeMode.CUSTOM, start=50, stop=90)
+    reads = _blank_direct_charge_and_count_helper_reads(monkeypatch, service, expected)
+    clock = [1000.0]
+    monkeypatch.setattr(service, "_now", lambda: clock[0])
+
+    assert service.status().charge == expected
+    clock[0] += service._charge_cache_ttl - 1
+    assert service.status().charge == expected
+    assert service.status().charge == expected
+    assert reads == [None], "the helper must be read once per TTL, not per poll"
+
+
+def test_charge_cache_refreshes_in_the_background_after_the_ttl(monkeypatch, tmp_store):
+    """An expired cache must not hold the poll for a ~12 s helper round trip."""
+    old = ChargeConfig(mode=ChargeMode.ADAPTIVE)
+    new = ChargeConfig(mode=ChargeMode.STANDARD)
+    state = {"value": old}
+    service = XpsHelper(control=MockBackend(), telemetry=MockBackend(), store=tmp_store)
+    reads = _blank_direct_charge_and_count_helper_reads(
+        monkeypatch, service, lambda: state["value"]
+    )
+    clock = [1000.0]
+    monkeypatch.setattr(service, "_now", lambda: clock[0])
+
+    service.status()  # caches the old value
+    assert reads == [None]
+
+    clock[0] += service._charge_cache_ttl + 1
+    state["value"] = new
+    status = service.status()
+
+    # The poll gets the last known value immediately ...
+    assert status.charge == old
+    # ... and the refresh happens on a background thread with zero lock wait so
+    # it can never queue ahead of a user's write.
+    _wait_until(lambda: not service._charge_refreshing)
+    assert reads == [None, 0.0]
+
+    assert service.status().charge == new
+
+
+def test_unreadable_charge_is_cached_and_stays_honest(monkeypatch, tmp_store):
+    """A failed read is cached too, so a broken helper cannot cost 12 s a poll."""
+    service = XpsHelper(control=MockBackend(), telemetry=MockBackend(), store=tmp_store)
+    reads = _blank_direct_charge_and_count_helper_reads(monkeypatch, service, None)
+    clock = [1000.0]
+    monkeypatch.setattr(service, "_now", lambda: clock[0])
+
+    first = service.status()
+    assert first.charge is None, "an unreadable value is never invented"
+    assert service.status().charge is None
+    assert reads == [None]
+
+
+def test_refresh_charge_forces_a_read_and_updates_the_cache(monkeypatch, tmp_store):
+    old = ChargeConfig(mode=ChargeMode.ADAPTIVE)
+    new = ChargeConfig(mode=ChargeMode.STANDARD)
+    state = {"value": old}
+    service = XpsHelper(control=MockBackend(), telemetry=MockBackend(), store=tmp_store)
+    reads = _blank_direct_charge_and_count_helper_reads(
+        monkeypatch, service, lambda: state["value"]
+    )
+    clock = [1000.0]
+    monkeypatch.setattr(service, "_now", lambda: clock[0])
+    service.status()
+    assert reads == [None]
+
+    state["value"] = new
+    assert service.refresh_charge() == new  # ignores the TTL
+    assert len(reads) == 2
+    assert service.status().charge == new
+
+    service.invalidate_charge_cache()
+    service.status()
+    assert len(reads) == 3, "invalidate_charge_cache forces the next poll to re-read"
+
+
+def test_a_verified_charge_write_updates_the_cache_without_another_read(monkeypatch, tmp_store):
+    """After a write, the verified target is the cache: no 12 s read is needed."""
+    from xpshelper import privileged as priv
+
+    _route_charge_writes_through_the_helper(
+        monkeypatch, lambda command, **_kwargs: priv.HelperResult(exit_code=0)
+    )
+    service = XpsHelper(control=MockBackend(), telemetry=MockBackend(), store=tmp_store)
+    old = ChargeConfig(mode=ChargeMode.ADAPTIVE)
+    reads = _blank_direct_charge_and_count_helper_reads(monkeypatch, service, old)
+    clock = [1000.0]
+    monkeypatch.setattr(service, "_now", lambda: clock[0])
+
+    assert service.status().charge == old
+    assert len(reads) == 1
+
+    target = service.set_charge(ChargeMode.STANDARD)
+
+    assert service.status().charge == target
+    assert len(reads) == 1, "the verified write refreshed the cache by itself"
