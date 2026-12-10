@@ -8,20 +8,19 @@ Power Manager, no Command | Configure, no Command | Monitor.
 
 ```
 $ xps-helper status
-XPS Helper 0.7.4  --  XPS 13 7390 2-in-1
+XPS Helper 0.9.3  --  XPS 13 7390 2-in-1
 backends: control=wmi-bios, telemetry=wmi
 
 Thermal profile : (unavailable)
-Charge          : Custom: charge from 60% up to 80%
-Battery         : 76%, charging, health 91.3%
-Temperature     : (unavailable)
-Charge modes    : Standard, Express Charge, Primarily AC Use, Adaptive, Custom
+Charge          : Custom: charge from 50% up to 90%
+Battery         : 94%, on AC, health 90.4% of design
+Temperature     : DPTF zone 7 (205 mW) 74.0 C  (DPTF zone 8 (9 mW) 74C, ...)
 ```
 
 `Thermal profile` is unavailable on this model because its BIOS has no
 `ThermalManagement` attribute; the thermal mode lives behind a different interface
-and is set with `xps-helper thermal` (see below). `Temperature` is unavailable
-because no sensor source that populates zones is installed here.
+and is set with `xps-helper thermal` (see below). Temperatures come from the Intel
+DPTF zones, which report real values on this unit when the read is elevated.
 
 ---
 
@@ -49,6 +48,12 @@ also implemented.
 
 `cctk` (Dell Command | Configure) is still supported **as an optional fallback**
 if you already happen to have it, but it is never required and never downloaded.
+
+One honest nuance: when Dell Power Manager happens to be installed, the
+**capability report** may load Dell's own `SmbLib` to parse the SMBIOS
+calling-interface tables. That improves the report; it is not needed to read or
+write anything, and without it the app says "unknown" where it would otherwise
+say "supported", instead of guessing.
 
 The attribute *values* are identical to cctk's, because they are the same BIOS
 attributes: `Optimized` / `Quiet` / `Cool` / `UltraPerformance`, and
@@ -83,10 +88,23 @@ project targets. What that run established:
 - **Every write needs administrator rights**, even though reads do not. An
   unelevated process is refused with "Access denied" while the namespace itself
   is plainly present.
-- No temperature or fan sensors were available on the test machine: it has no
-  Dell Command | Monitor, no `MSAcpi_ThermalZoneTemperature`, and no
-  LibreHardwareMonitor. The Intel DPTF class (`EsifDeviceInformation`) exists but
-  reports no zones on this unit. Battery reporting worked; temperature did not.
+- **Temperatures come from Intel DPTF.** `root\wmi :: EsifDeviceInformation`
+  reports nine thermal zones on this unit, eight of which carry a value (the ninth
+  is an unused sentinel). That class refuses an unelevated read with "Access
+  denied", so the app reads it elevated and must not treat a refusal as "no
+  sensors" -- an earlier version made exactly that mistake. The zones are also not
+  always populated: after one month-long uptime they returned nothing, and a reboot
+  restored them. Fan RPM, skin temperature and package power are unreadable on this
+  unit by any means available without a kernel driver.
+
+A four-agent review in December 2026 re-checked all of the above against Dell's
+own assemblies, the hardware, and the code. It found the firmware work correct but
+several honesty defects in the app — a non-concurrency-safe helper, charge writes
+reported as applied without read-back, disproven wattage claims still shipped, and a
+test whose assertion could never fail. Those are fixed, and the reports (including
+the benchmark that disproved the thermal-mode claims) are in
+[`docs/review/`](docs/review/). If you only read one, read
+[REVIEW-SUMMARY.md](docs/review/REVIEW-SUMMARY.md).
 
 **Off-hardware**, the full test suite covers firmware token
 tables, Dell's threshold rules, WMI JSON interpretation, `PossibleValue`
@@ -121,10 +139,20 @@ xps-helper --elevate doctor
 ```
 
 Windows shows its normal UAC prompt; nothing is bypassed, and the command is
-never run elevated silently. The GUI offers a **Restart as administrator**
-button when it detects that the firmware is refusing access. If you dismiss the
-prompt the app says so and reports that **nothing was changed**, rather than
-claiming a write it cannot confirm.
+never run elevated silently. If you dismiss the prompt the app says so and reports
+that **nothing was changed**, rather than claiming a write it cannot confirm.
+
+The better option for repeated use is to register the helper **once** (one UAC
+prompt) and never see a prompt again:
+
+```powershell
+xps-helper helper --install --force
+```
+
+The window says which path it is using: *administrator: yes*, or *administrator:
+no -- changes will be made through the installed privileged helper (no UAC
+prompt)*. It only offers an elevation banner when there is no helper and the
+firmware is refusing access.
 
 ---
 
@@ -304,9 +332,10 @@ xps-helper.exe helper --install --force
 `xps-helper.exe helper` reports what the task is *actually* registered to run and
 warns when that path has gone missing, rather than claiming everything is fine.
 
-Dell Power Manager still works and remains a fine alternative; the difference is that
-XPS Helper now does it too, and does it in its own code rather than by driving Dell's
-binaries.
+The task is registered with the windowless **pythonw.exe** where one exists, so a
+privileged operation allocates no console window. That matters: with python.exe
+Windows creates a black console for every privileged call, and no Python code can
+undo that before it appears.
 
 ### Doing it without a UAC prompt
 
@@ -378,7 +407,8 @@ silently report "not elevated"), and when no helper is installed nothing changes
 | Thermal modes | ⚠️ Stored, effect unconfirmed | Dell's separate ACPI-WMI USTT interface sets and reads back Balanced / Cool / Quiet / Ultra on an XPS 13 7390 2-in-1. No CPU-throughput effect was measurable there, and Dell's `ThermalManagement` BIOS attribute does not exist on that model. See [Does changing the thermal mode do anything?](#does-changing-the-thermal-mode-do-anything) |
 | Battery charge limit | ✅ Standard / Express Charge / Primarily AC Use / Adaptive / Custom | Verified writing and reading back on real hardware. Custom takes a start/stop range, e.g. 60–80% |
 | Battery health & status | ✅ | Percent, AC state, health %, time remaining |
-| Temperature / fan monitoring | ✅ | CPU temp via LibreHardwareMonitor (open source) or ACPI. **Neither was present on the test machine**, so this path is untested against real sensors |
+| Temperature monitoring | ✅ | Intel DPTF zones (`root\wmi :: EsifDeviceInformation`): nine on the test unit, eight with values. Needs elevation, because the class refuses an unelevated read. LibreHardwareMonitor, OpenHardwareMonitor, HWiNFO and Dell Command \| Monitor are used as extra sources when present |
+| Fan speed | ❌ | No fan sensor is readable on this unit through any source available without a kernel driver. Manual fan control is impossible either way |
 | Tray icon with quick switching | ✅ | Icon colour reflects the active profile |
 | CLI + scripting | ✅ | Every GUI action has a CLI equivalent, plus `--elevate` |
 | Fan curves / manual fan speed | ❌ | The fan is owned by the EC/BIOS on an XPS 13 |
@@ -391,8 +421,9 @@ silently report "not elevated"), and when no helper is installed nothing changes
   enumeration attributes and none of them is a thermal profile, so this feature
   cannot work there. The app reports that as a firmware limitation instead of
   failing cryptically.
-- **Changing any setting needs administrator rights.** Use `--elevate`, or the
-  GUI's *Restart as administrator* button.
+- **Changing any setting needs administrator rights.** Install the privileged
+  helper once (`xps-helper helper --install`) and nothing prompts afterwards; from
+  the CLI you can also use `--elevate` for a one-off prompt.
 - **Manual fan control is not possible.** The fan is EC-controlled on an XPS 13.
 - **TDP cannot be set directly.** The thermal modes are the only power-related knob
   this tool offers where the firmware exposes it; on the test unit they had no
@@ -410,10 +441,13 @@ silently report "not elevated"), and when no helper is installed nothing changes
 - Either the **prebuilt .exe** (no Python needed — see Releases), or **Python 3.9+**.
 - Administrator rights to *change* settings. Reading does not need them.
 
-Optional, and **not Dell software**:
+Temperatures need no extra software on a Dell laptop: the Intel DPTF zones are part
+of the firmware interface. These are optional extra sources, used automatically when
+running, and **none of them is Dell software you have to install**:
 
-- **[LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)** — accurate CPU package temperature and fan RPM. Open source.
-- **Dell Command | Monitor** — optional extra sensor source. Not required.
+- **[LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)** or **OpenHardwareMonitor** — package temperature, power and fan RPM over WMI.
+- **HWiNFO** with *Report to Registry* enabled — read from `HKLM\SOFTWARE\HWiNFO64\VSB`.
+- **Dell Command | Monitor** — optional; one more probe source, not a requirement.
 - **pystray + Pillow** — tray icon. Without them the app runs as a normal window.
 
 ---
@@ -431,7 +465,9 @@ Actions on a Windows runner, so no Python is needed on your machine.
 > thermal mode, writing a BIOS attribute and registering the privileged helper all
 > require elevation, so the program asks up front and then works.
 
-- **Double-click** it for the tray/window interface.
+- **Double-click** it for the window: a compact 600 x 400 popup that opens above
+  the tray in the bottom-right corner, like G-Helper, and hides back to the tray
+  when closed.
 - **Run it with arguments** for the command line:
 
   ```powershell
@@ -530,6 +566,7 @@ xps-helper [--backend auto|native|cctk|mock|null] [--config PATH] [--elevate] [-
 | `doctor [--json] [--no-raw]` | Diagnose which features work on this machine |
 | `capabilities [--json]` | What the BIOS reports as supported |
 | `diagnose-wmi [--json]` | Deep report: which Dell WMI interfaces exist, probed via both providers |
+| `sensors [--json]` | Every temperature reading, with its source, hottest first |
 | `helper [--install\|--uninstall\|--force] [--json]` | Manage the no-prompt privileged helper |
 | `privileged-run -- <cmd>` | Run a command elevated, with no prompt |
 | `settings [...]` | View/change persisted settings |
@@ -558,19 +595,45 @@ installed, `mock` = simulated XPS 7390 for demos on any machine, `null` = disabl
 xps-helper gui
 ```
 
-- Radio buttons apply immediately (like G-Helper).
-- Options your firmware does not support are **disabled** based on a live probe,
-  not hidden. If the BIOS has no such attribute at all (no thermal profile on an
-  XPS 13 7390 2-in-1, say) the whole group is disabled and the hint says why,
-  rather than offering a button that can only fail.
-- If the firmware is refusing access because the app is not elevated, a **Restart
-  as administrator** button appears.
-- Closing the window hides it to the tray; **Quit** in the tray menu exits.
-- The tray icon changes colour with the active profile.
-- **Doctor report** opens the full diagnostic text.
-- The first reading takes a few seconds: probing the BIOS means enumerating every
-  attribute, which is the single most expensive thing the app does. Later
-  refreshes reuse it and are fast.
+The window is a **600 x 400** popup laid out like G-Helper, anchored **10 px from
+the bottom-right corner of the working area** so it appears above the notification
+area. It is not centred and it is not a full settings dialog:
+
+```
+Performance Mode   Balanced · Cool · Quiet · Ultra
+Charge Mode        Standard · Express · Primarily AC · Adaptive · Custom
+Battery Limit      ──────────●──────────   [100 %]   [Start 50 %]
+Footer             Reset · Apply saved · Extra… · Quit
+```
+
+- **Clicking anything gives feedback in the same frame** — the control goes into a
+  pending state and the message line says *Applying Quiet…* before any work
+  starts. The label is only marked selected once the firmware reports it back; a
+  failed write reverts and says why.
+- Clicks are **queued, not dropped**, if another write is in flight, and a status
+  poll can never take the write slot or repaint over a pending state.
+- **Advanced settings live in an Extra… window**: start-with-Windows, reapply on
+  power change, the Doctor report, WMI diagnosis, the BIOS password prompt, the
+  update check, the version and the privilege/write-path line. G-Helper keeps its
+  own advanced options in a separate form for the same reason.
+- Closing the window hides it to the tray; **Quit** in the tray menu exits. The
+  tray icon changes colour with the active mode.
+- Unsupported options are disabled from a live probe, with a hint that says why,
+  rather than a button that can only fail.
+- The **first launch** spends about half a minute probing the BIOS in the
+  background while the window is already usable; later refreshes are cache-only.
+- The window polls every **12 s** and re-reads the thermal mode about once a
+  minute, so a change made in Dell Power Manager is picked up without hammering
+  the firmware.
+
+### Why changes take a few seconds
+
+Reading or writing a Dell BIOS attribute costs seconds of firmware time — measured
+at roughly 3 s per WMI call, with a charge write plus its read-back verification
+taking about 20 s end to end. Nothing in the app can make the firmware answer
+faster; what it can do, and now does, is show you immediately that the click was
+accepted. Status polling, by contrast, is cache-backed and takes about a
+millisecond, which is what makes the window feel responsive.
 
 ---
 
@@ -626,6 +689,10 @@ command text. There is a test for that.
 Written atomically; a corrupt or hand-edited file falls back to defaults instead
 of blocking startup.
 
+`refresh_seconds` is the CLI/`status --watch` interval. The window enforces a floor
+of **12 s** for its own polling, and re-reads the thermal mode about once a minute,
+because a firmware read costs seconds on this hardware.
+
 ---
 
 ## How it is built
@@ -648,7 +715,7 @@ of blocking startup.
         TelemetryBackend: WMI (Windows) | sysfs+psutil (Linux) | mock
 ```
 
-Three decisions worth knowing:
+Four decisions worth knowing:
 
 1. **Capabilities are probed, never assumed.** The BIOS reports `PossibleValues`
    per attribute; the app reads that, so it shows what your machine can really
@@ -664,20 +731,27 @@ Three decisions worth knowing:
 3. **Monitoring never raises.** If one sensor fails, the rest of the status still
    displays, with a warning.
 
+4. **Expensive things are cached, not repeated.** The capability probe (every BIOS
+   attribute, about 28 s) runs once; provider availability is discovered once;
+   static battery data is cached for the process; charge state and DPTF
+   temperatures have a 60 s TTL with a background refresh. That is why a status
+   poll costs about a millisecond instead of half a minute, and why the window no
+   longer holds the write path hostage while it polls.
+
 ---
 
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `doctor` says the BIOS interface is present but "Windows denied access to it" | The app is not elevated; the firmware refuses unelevated writes **and** attribute reads | Run `xps-helper --elevate <command>`, or press **Restart as administrator** in the GUI |
+| `doctor` says the BIOS interface is present but "Windows denied access to it" | The app is not elevated; the firmware refuses unelevated writes **and** attribute reads | Install the helper once (`xps-helper helper --install`) so changes need no prompt, or run `xps-helper --elevate <command>` |
 | `doctor` says the BIOS did not expose `BIOSAttributeInterface` **and** the namespace is missing | Machine predates WMI-ACPI, or the interface is disabled in BIOS setup | Run `xps-helper diagnose-wmi` (or the GUI's **Diagnose WMI** button) and open an issue with the report |
 | `Thermal profiles: This BIOS does not list ThermalManagement` | This model has no thermal-profile attribute at all | Not fixable in software. Charge control is unaffected. Confirmed on an XPS 13 7390 2-in-1, BIOS 1.35.0 |
 | Writing a charge mode changes nothing, or reports a failure | Older builds sent `Custom:60-80` as one token, which this firmware rejects | Fixed in v0.2.1: Custom writes `CustomChargeStart`/`CustomChargeStop` and then the bare `Custom` token |
-| A PowerShell window flashes up repeatedly | Fixed in v0.2.0 | Update to v0.2.0 or later |
+| A black console window flashes on every change | Up to v0.9.2 the privileged task ran `python.exe`, a console program | Fixed in v0.9.3. Re-register the task once with `xps-helper helper --install --force` |
 | "password required" / status 3 | BIOS administrator password is set | Enter it in the GUI, or set `XPSHELPER_BIOS_PWD` |
 | "The firmware reported X after we asked for Y" | The write was silently declined | Detach a Thunderbolt dock and retry |
-| No temperature shown | No sensor source on this machine | Run LibreHardwareMonitor, or install Dell Command \| Monitor. Neither was present on the test machine |
+| No temperature shown | The Intel DPTF class refuses unelevated reads, and it is not always populated | It needs elevation (the helper or an elevated launch). If `doctor` says the read was refused, that is access, not absence; if it reports the class empty, a reboot has restored it on this unit |
 | No fan speed shown | No Dell Command \| Monitor installed | Optional. Manual fan control is impossible regardless |
 | Tray icon missing | pystray/Pillow not installed | `pip install -e ".[gui]"`, or just use the window |
 
@@ -702,6 +776,8 @@ src/xpshelper/
   service.py        persistence, write-with-verification, status assembly
   doctor.py         self-diagnosing capability report
   elevate.py        re-launching the app with administrator rights (Windows UAC)
+  privileged.py     the no-prompt helper: registers a Scheduled Task and shuttles
+                    one request at a time through it, with a cross-process lock
   elevated_run.py   the entry point the elevated child runs (JSON request in,
                     stdout/stderr/exit-code files out)
   thermal.py        Dell's non-BIOS-attribute thermal interface (capability probe;
@@ -715,7 +791,10 @@ src/xpshelper/
     wmi.py          telemetry: battery, temps, fans
     linux.py        telemetry: sysfs + psutil
     mock.py         simulated XPS 7390
-  gui/              tkinter window, optional pystray tray
+  gui/
+    app.py          the window: panels, click handling, poll/write arbitration
+    widgets.py      G-Helper-style rounded cards, sliders, section headers
+    theme.py        G-Helper's palette (dark/light) and design tokens
 ```
 
 Everything hardware-specific sits behind the `ControlBackend` /
